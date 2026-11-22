@@ -105,3 +105,26 @@ def test_single_transit_entry_recovered_by_epoch():
     assert recovered.decide(recovered.match([c], [on]))[7]['verdict'] == 'recovered'
     off = dict(on, t0=175.0 + 2 / 24)
     assert recovered.decide(recovered.match([c], [off]))[7]['verdict'] == 'known_star'
+
+
+def test_sync_window_is_one_duration(tmp_path):
+    """At P = 0.4 d a 0.3 d window spans every phase; the window is the transit duration."""
+    from occulta import survey
+    con = survey.db(tmp_path / 'hunt.db')
+    for t, p, t0 in ((1, 0.4, 100.0), (2, 0.4, 100.15), (3, 0.4, 100.02)):
+        con.execute("INSERT INTO candidate(tic, kind, period, t0, status) VALUES (?, 'bls', ?, ?, 'new')", (t, p, t0))
+        con.execute('INSERT INTO star_sector(tic, sector, cam, ccd) VALUES (?, 10, 1, 1)', (t,))
+    assert sorted(screen.sync_twins(con, 1, 0.4, 100.0)) == [2, 3]
+    assert screen.sync_twins(con, 1, 0.4, 100.0, dur_h=1.0) == [3]
+
+
+def test_blended_neighbour_and_known_variable():
+    c = {'tic': 7, 'name': 'TIC 7', 'ra': 10.0, 'dec': 0.0, 'period': 1.2732, 't0': 100.0, 'dur_h': 2.0}
+    toi = {'cat': 'ExoFOP TOI', 'kind': 'planet candidate', 'id': 8, 'ra': 10.0 + 20 / 3600, 'dec': 0.0,
+           'period': 1.27322, 't0': None, 'name': 'TOI-4238.01', 'cls': 'TOI', 'ref': '', 'bib': ''}
+    assert recovered.decide(recovered.match([c], [toi]))[7]['verdict'] == 'recovered'
+    assert 7 not in recovered.decide(recovered.match([c], [dict(toi, period=3.1)]))
+    rr = {'cat': 'VSX', 'kind': 'variable', 'id': 7, 'ra': None, 'dec': None, 'period': 0.4244, 't0': None,
+          'name': 'V1', 'cls': 'RRC', 'ref': '', 'bib': ''}
+    assert recovered.decide(recovered.match([c], [rr]))[7]['verdict'] == 'known_variable'
+    assert recovered._btjd('0') is None and recovered._btjd('') is None and recovered._btjd('2459000.5') == 2000.5

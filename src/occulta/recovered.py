@@ -13,8 +13,10 @@ The catalogues are read from one folder of plain files (fetch() writes them):
              frequency), VSX eclipsing types and SIMBAD eclipsing-binary types (no period: star-level only)
 
 Matches are returned as a table with one row per (candidate, catalogue entry); decide() reduces it to one verdict per
-candidate: 'recovered' (period-compatible match), 'known_star' (the star is listed with another period; kept as
-a note, never as a new detection when the catalogue says eclipsing binary).
+candidate: 'recovered' (period-compatible match), 'known_variable' (the period of a catalogued pulsator or rotator, or a
+harmonic of it), 'known_star' (the star is listed with another period; kept as a note, never as a new detection when
+the catalogue says eclipsing binary). A catalogued star between MATCH_ARCSEC and BLEND_ARCSEC (two TESS pixels) counts
+only at a related period, since its signal then reaches the candidate's aperture.
 
     occulta recovered [--catalogues DIR] [--out FILE.csv]
 """
@@ -28,6 +30,7 @@ import numpy as np
 
 REL_TOL = 0.015            # fractional period agreement
 MATCH_ARCSEC = 10.0        # within this separation the catalogue star is the candidate star (3 TESS pixels would blend)
+BLEND_ARCSEC = 42.0        # two TESS pixels: a catalogued signal this close, at a related period, is the same signal blended
 RELATIONS = (('P', 1.0), ('2P', 2.0), ('P/2', 0.5), ('3P', 3.0), ('P/3', 1 / 3))
 EB_VSX = ('E', 'EA', 'EB', 'EW', 'EC', 'ED', 'ELL', 'GS', 'AR', 'D', 'DM', 'DS', 'DW', 'K', 'KE', 'KW', 'SD', 'DC', 'PN')
 EB_SIMBAD = ('EB*', 'Al*', 'bL*', 'WU*', 'EP*', 'EB?', 'Al?', 'SB*', 'SB?')
@@ -73,6 +76,12 @@ def on_ephemeris(c, t0):
     except (KeyError, TypeError, ValueError):
         return False
     return p > 0 and abs(((t0 - tc) / p + 0.5) % 1 - 0.5) * p <= half
+
+
+def _btjd(x):
+    """BTJD from a full BJD catalogue epoch; None when the catalogue gives none (ExoFOP writes 0 or a blank)."""
+    v = _num(x)
+    return v - 2457000 if v else None
 
 
 def _num(x):
@@ -122,15 +131,15 @@ def load(folder):
             ref=_short_ref(r['disc_refname']), bib=_ads(r['disc_refname']))
     for r in csvrows('toi_nea.csv'):
         add(cat='NASA Exoplanet Archive (TOI)', kind='planet candidate', id=int(r['tid']), ra=_num(r['ra']),
-            dec=_num(r['dec']), period=_num(r['pl_orbper']), t0=(_num(r['pl_tranmid']) or 0) - 2457000 or None,
+            dec=_num(r['dec']), period=_num(r['pl_orbper']), t0=_btjd(r['pl_tranmid']),
             cls=f"TOI {r['tfopwg_disp']}", name=r['toidisplay'], ref='TESS Objects of Interest', bib='')
     for r in csvrows('exofop_toi.csv'):
         add(cat='ExoFOP TOI', kind='planet candidate', id=int(r['TIC ID']), ra=_num(r.get('RA')), dec=_num(r.get('Dec')),
-            period=_num(r['Period (days)']), t0=(_num(r['Epoch (BJD)']) or 0) - 2457000 or None,
+            period=_num(r['Period (days)']), t0=_btjd(r['Epoch (BJD)']),
             cls=f"TOI {r.get('TFOPWG Disposition', '')}", name=f"TOI-{r['TOI']}", ref='ExoFOP TESS TOI list')
     for r in csvrows('exofop_ctoi.csv'):
         add(cat='ExoFOP CTOI', kind='planet candidate', id=int(r['TIC ID']), ra=_num(r['RA']), dec=_num(r['Dec']),
-            period=_num(r['Period (days)']), t0=(_num(r['Transit Epoch (BJD)']) or 0) - 2457000 or None,
+            period=_num(r['Period (days)']), t0=_btjd(r['Transit Epoch (BJD)']),
             cls=f"CTOI {r.get('TFOPWG Disposition', '')}", name=f"CTOI {r['CTOI']}",
             ref=f"ExoFOP CTOI ({r.get('User', '')})")
     for r in csvrows('arxiv_entries.csv'):                 # tables copied from arXiv sources (columns cat kind id period cls ref bib)
@@ -222,14 +231,16 @@ def match(cands, entries, arcsec=MATCH_ARCSEC):
             ra, de = np.radians(c['ra']), np.radians(c['dec'])
             cs = np.sin(de) * np.sin(pde) + np.cos(de) * np.cos(pde) * np.cos(ra - pra)
             sep = np.degrees(np.arccos(np.clip(cs, -1, 1))) * 3600
-            for i in np.where(sep <= arcsec)[0]:
+            for i in np.where(sep <= max(arcsec, BLEND_ARCSEC))[0]:
                 e = pos[i]
                 if id(e) not in hits:
-                    hits[id(e)] = (e, 'coord', float(sep[i]))
+                    hits[id(e)] = (e, 'coord' if sep[i] <= arcsec else 'blend', float(sep[i]))
         for e, how, sep in hits.values():
             rel = period_relation(c['period'], e['period'])
             if not rel and not e['period'] and on_ephemeris(c, e.get('t0')):     # ExoFOP writes 0 for no period
                 rel = 'epoch'       # a single-transit catalogue entry (no period) whose transit our ephemeris predicts
+            if how == 'blend' and not rel:
+                continue            # a neighbour within two pixels counts only when it shows the same signal
             rows.append({'tic': c['tic'], 'cat': e['cat'], 'kind': e['kind'], 'how': how, 'sep': sep,
                          'cat_name': e['name'], 'cat_period': e['period'], 'cat_class': e['cls'], 'ref': e['ref'],
                          'bib': e['bib'], 'relation': rel,
@@ -258,6 +269,12 @@ def decide(rows):
             r = rec[0]
             out[tic] = dict(verdict='recovered', match=r, others=sorted({x['cat'] for x in rec}))
             continue
+        # a candidate at the period of a catalogued pulsator or rotator (or a harmonic of it) is that known variability
+        var = [r for r in rs if r['relation'] and r['kind'] == 'variable']
+        if var:
+            out[tic] = dict(verdict='known_variable', match=var[0], others=sorted({x['cat'] for x in var}))
+            continue
+        rs = [r for r in rs if r['how'] != 'blend']     # an unrelated neighbour two pixels away says nothing of this star
         eb = [r for r in rs if r['kind'] == 'EB']
         if eb:
             out[tic] = dict(verdict='known_eb_star', match=eb[0], others=sorted({x['cat'] for x in eb}))

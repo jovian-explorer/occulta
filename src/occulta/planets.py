@@ -511,12 +511,15 @@ def vet(con, tic, findings):
         # a sector-synchronised systematic (momentum dumps, K2 thruster firings, scattered light) shows up on stars imaged
         # in the same sector or campaign, on any camera or module, since the spacecraft events are common to all of them;
         # a period/epoch match with a star never observed in the same sector is a chance coincidence among tens of
-        # thousands of candidates, not evidence of a systematic
+        # thousands of candidates, not evidence of a systematic. The epochs must agree within one transit duration (at most
+        # 0.3 d): a fixed 0.3 d window spans every phase of a period below 0.6 d, so that any short-period star with the
+        # same period in a shared sector would count as a twin.
+        sync_tol = min(0.3, t14) if np.isfinite(t14) and t14 > 0 else min(0.3, dur_d)
         for (otic, oP, oT0) in con.execute(
                 'SELECT c.tic, c.period, c.t0 FROM candidate c WHERE c.tic != ? AND c.period > 0 AND EXISTS ('
                 'SELECT 1 FROM star_sector a JOIN star_sector b ON a.sector = b.sector '
                 'WHERE a.tic = ? AND b.tic = c.tic)', (tic, tic)).fetchall():
-            if abs(oP / P - 1) < 0.003 and oT0 is not None and abs((((oT0 - t0) / P + 0.5) % 1 - 0.5) * P) < 0.3:
+            if abs(oP / P - 1) < 0.003 and oT0 is not None and abs((((oT0 - t0) / P + 0.5) % 1 - 0.5) * P) < sync_tol:
                 reasons.append(f'same period and epoch as {sources.name_of(otic)}: sector-synchronised systematic')
                 break
         if np.isfinite(rho_star) and 0.05 * rho_star <= rho_transit < 0.2 * rho_star:

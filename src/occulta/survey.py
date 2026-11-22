@@ -188,6 +188,11 @@ def refresh_known(con):
                 rows.append((off + int(r[col]), 'EB catalogue', num(r[pcol]), e, None, None))
         except Exception as e:
             log('EB catalogue fetch failed', cat, repr(e)[:120])
+    # a failed or truncated download (an error page parses as zero rows) must never empty the list: every known planet
+    # would then pass as new
+    old = con.execute('SELECT COUNT(*) FROM known').fetchone()[0]
+    if len(rows) < 0.9 * old:
+        raise requests.exceptions.RequestException(f'known-object lists incomplete ({len(rows)} rows, {old} before)')
     con.execute('DELETE FROM known')
     con.executemany('INSERT INTO known VALUES (?,?,?,?,?,?)', rows)
     con.commit()

@@ -47,14 +47,16 @@ def _num(pat, text):
     return float(m.group(1)) if m else None
 
 
-def sync_twins(con, tic, p, t0):
+def sync_twins(con, tic, p, t0, dur_h=None):
     """Other candidates, imaged in a sector shared with this star, with the same period and epoch: the same-sector rule
-    of planets.vet (0.3 per cent in period, 0.3 d in epoch), repeated for candidates vetted before that rule."""
+    of planets.vet (0.3 per cent in period, epochs within one transit duration and at most 0.3 d), repeated for
+    candidates vetted before that rule. A fixed 0.3 d window would span every phase of a period below 0.6 d."""
+    tol = min(0.3, dur_h / 24) if dur_h else 0.3
     out = []
     for o, q, u in con.execute('SELECT c.tic, c.period, c.t0 FROM candidate c WHERE c.tic != ? AND c.period > 0 AND EXISTS ('
                                'SELECT 1 FROM star_sector a JOIN star_sector b ON a.sector = b.sector '
                                'WHERE a.tic = ? AND b.tic = c.tic)', (tic, tic)):
-        if u is not None and abs(q / p - 1) < 0.003 and abs((((u - t0) / p + 0.5) % 1 - 0.5) * p) < 0.3:
+        if u is not None and abs(q / p - 1) < 0.003 and abs((((u - t0) / p + 0.5) % 1 - 0.5) * p) < tol:
             out.append(o)
     return out
 
@@ -170,7 +172,8 @@ def main(argv=None):
             r['tic'] = int(r['tic'])
             r['sep'] = float(r['sep']) if r['sep'] else None
         # a star already in a planet or eclipsing-binary catalogue is not a new discovery, whatever period the catalogue gives
-        found = {t: v for t, v in recovered.decide(m).items() if v['verdict'] in ('recovered', 'known_star', 'known_eb_star')}
+        found = {t: v for t, v in recovered.decide(m).items()
+                 if v['verdict'] in ('recovered', 'known_star', 'known_eb_star', 'known_variable')}
         sib = siblings_of([r for r in rows if r['tic'] not in found])
         now = time.strftime('%Y-%m-%d %H:%M')
         n = collections.Counter()
@@ -187,7 +190,7 @@ def main(argv=None):
                 ev = con.execute('SELECT sector, t0, depth_ppm, flags FROM event WHERE tic=?', (r['tic'],)).fetchall()
                 st = con.execute('SELECT contratio FROM tic WHERE tic=?', (r['tic'],)).fetchone()
                 st = {'contratio': st[0]} if st else {}
-                why = reject(r, ev, st, sib[r['tic']], sync_twins(con, r['tic'], r['period'], r['t0']))
+                why = reject(r, ev, st, sib[r['tic']], sync_twins(con, r['tic'], r['period'], r['t0'], r['dur_h']))
                 if why:
                     status = 'rejected'
                     note = 'screen ' + '; '.join(f'{c}: {d}' for c, d in why)

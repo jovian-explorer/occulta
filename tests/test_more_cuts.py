@@ -98,21 +98,22 @@ def test_gaia_checks_retry_a_refused_query(monkeypatch):
 
 
 def test_vetting_rejects_a_signal_shared_with_another_candidate_within_the_tolerance(tmp_path, monkeypatch):
-    """Another candidate within 0.3 % in period and 0.3 d in epoch points to a systematic of the spacecraft."""
-    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.4))
+    """Another candidate within 0.3 % in period and one transit duration in epoch points to a systematic of the spacecraft;
+    0.2 d off a 3-h transit, the two dips do not coincide."""
+    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.25))
     assert status == 'rejected' and 'sector-synchronised' in notes, notes
     status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.004, 1003.2))          # period 0.4 % away
     assert 'sector-synchronised' not in notes, notes
-    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13, 1003.6))                  # epoch 0.4 d away
+    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13, 1003.4))                  # epoch 0.2 d away, beyond the duration
     assert 'sector-synchronised' not in notes, notes
 
 
 def test_sector_synchronised_match_needs_the_same_sector_on_any_camera(tmp_path, monkeypatch):
     """A match with a star never imaged in the same sector is chance; one on another camera of the same sector is a
     spacecraft-wide systematic (momentum dump, K2 thruster firing) and still rejects."""
-    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.4), other_where=(2, 1))   # other sector
+    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.25), other_where=(2, 1))   # other sector
     assert 'sector-synchronised' not in notes, notes
-    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.4), other_where=(1, 3))   # other camera
+    status, _, notes = _vet(tmp_path, monkeypatch, other=(7.13 * 1.002, 1003.25), other_where=(1, 3))   # other camera
     assert status == 'rejected' and 'sector-synchronised' in notes, notes
 
 
