@@ -23,6 +23,8 @@ TIC row and the notes written by the earlier vetting), so it runs in seconds and
 reject(row, events, star, siblings) returns a list of (code, detail); an empty list keeps the candidate."""
 import re
 
+from .planets import ODD_EVEN_SIGMA
+
 ORBIT = 13.70            # TESS orbit, days
 PROV = range(99, 105)    # QLP sectors with provisional time stamps
 
@@ -100,7 +102,7 @@ def reject(row, events, star, siblings=0, twins=()):
     if cr is not None and cr >= 1.0:
         out.append(('BLEND', f'TIC contamination ratio {cr:.2f}: a neighbour is brighter than the target'))
     oe = _num(r'odd/even ([\d.]+) sigma', notes)
-    if label != 'eclipsing binary' and oe is not None and oe > 3.0:       # an EB's odd/even difference only doubles its period
+    if label != 'eclipsing binary' and oe is not None and oe > ODD_EVEN_SIGMA:       # an EB's odd/even difference only doubles its period
         out.append(('ODDEVEN', f'odd/even depths differ at {oe:.1f} sigma'))
     sec = _num(r'secondary (-?[\d.]+) sigma', notes)
     if label == 'planet' and sec is not None and sec > 3.0:

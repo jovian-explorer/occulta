@@ -55,7 +55,15 @@ def read_lc(path, fmt='qlp'):
         bkg, x, y = np.asarray(bkg, float), np.asarray(x, float), np.asarray(y, float)
     m = np.isfinite(t) & np.isfinite(f) & (q == 0) & (f > 0)
     meta = {'cam': grp[0], 'ccd': grp[1]}
-    return t[m] + off, f[m], bkg[m], x[m], y[m], meta
+    t, f = t[m] + off, f[m]
+    if FLUX_HOOK is not None:    # injection-recovery and null tests of the whole chain (occulta.inject.chain)
+        f = FLUX_HOOK(path, t, f)
+    return t, f, bkg[m], x[m], y[m], meta
+
+
+# f_new = FLUX_HOOK(path, t, f): set by occulta.inject.chain to inject, invert or scramble every light curve that the
+# search, the vetting and the classification read; None in the survey
+FLUX_HOOK = None
 
 
 def read_qlp(path):

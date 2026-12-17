@@ -70,8 +70,8 @@ def test_sync_twin_in_shared_sector(tmp_path):
 
 
 def test_stored_statistics_repeated():
-    assert 'ODDEVEN' in codes(row(notes='odd/even 4.2 sigma'), events())
-    assert 'ODDEVEN' not in codes(row(objtype='eclipsing binary', notes='odd/even 4.2 sigma'), events())
+    assert 'ODDEVEN' in codes(row(notes='odd/even 8.2 sigma'), events())
+    assert 'ODDEVEN' not in codes(row(objtype='eclipsing binary', notes='odd/even 8.2 sigma'), events())
     assert 'SECOND' in codes(row(notes='no secondary at any phase (best 12.0 sigma, threshold 10.0)'), events())
 
 

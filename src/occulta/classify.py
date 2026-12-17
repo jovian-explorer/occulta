@@ -2,7 +2,7 @@
 contamination ratio) are filled from TIC v8.2 at MAST, and from the star table for Kepler and K2 stars; the companion
 radius follows as Rp = sqrt(depth) * R_star. A candidate is a planet below 2 R_J, a brown dwarf or low-mass star
 (ambiguous) between 2 and 3 R_J, and an eclipsing binary above 3 R_J or when the vetting found a secondary eclipse or an
-odd/even depth difference above 3 sigma. A host larger than 3 R_sun is flagged as a giant. Each host is also
+odd/even depth difference above 7 sigma (planets.ODD_EVEN_SIGMA). A host larger than 3 R_sun is flagged as a giant. Each host is also
 cross-matched with Gaia DR3 and DR4: a two-body orbit at the transit period (or half or twice it) makes the candidate an
 eclipsing binary, with the companion mass from the spectroscopic mass function at sin i = 1 (a companion between 13 M_J
 and 0.08 M_sun makes a planet candidate a brown dwarf or low-mass star); RUWE above 1.4, an orbit at
@@ -38,9 +38,11 @@ whose median shows the eclipse. The label goes into the new candidate column obj
 
     occulta classify [--status ready] [--no-gaia] [--no-external] [--sampler bootstrap|nested] [TIC ...]
     occulta classify --gaia-dr4      (only the Gaia DR4 orbit and eclipsing-binary test, on the classified candidates)
+    occulta classify --gaia-epoch    (only the Gaia DR4 epoch-photometry, epoch-RV and radius tests; occulta.gaia_epoch)
 """
 import argparse
 import json
+import re
 import time
 
 import numpy as np
@@ -51,7 +53,8 @@ from . import survey
 RJ_RSUN = 71492.0 / 695700.0       # equatorial radius of Jupiter in solar radii
 PLANET_MAX_RJ, BD_MAX_RJ = 2.0, 3.0
 GIANT_RSUN = 3.0
-OE_SIGMA = SEC_SIGMA = 3.0          # the cuts of planets.vet
+from .planets import ODD_EVEN_SIGMA as OE_SIGMA   # the cuts of planets.vet (odd/even recalibrated on injected planets, 27 Nov 2026)
+SEC_SIGMA = 3.0
 
 
 ALIAS_P_MAX = 1.0                   # d: only periods below this are tested (the shortest known giants are at 0.67 d)
@@ -307,9 +310,29 @@ def gaia_dr3(con, tics):
         LEFT JOIN gaiadr3.astrophysical_parameters AS p ON p.source_id=g.source_id"""
     try:
         r = Gaia.launch_job_async(q, upload_resource=str(f), upload_table_name='pos').get_results()
-    except Exception as e:                       # archive down or overloaded: classify without Gaia
-        print(f'Gaia DR3 cross-match skipped: {e}')
-        return {}
+    except Exception as e:
+        # the ESA archive at times refuses the upload join with astrophysical_parameters (HTTP 500) while it serves
+        # the other joins: query those, then fetch the astrophysical parameters of the matched sources by source_id
+        try:
+            from astropy.table import MaskedColumn
+            q2 = re.sub(r',\s*p\.\w+ AS \w+', '', q.replace('SELECT u.sid,', 'SELECT u.sid, g.source_id AS gsid,'))
+            q2 = q2.split('LEFT JOIN gaiadr3.astrophysical_parameters')[0]
+            r = Gaia.launch_job_async(q2, upload_resource=str(f), upload_table_name='pos').get_results()
+            ids = sorted({int(x) for x in r['gsid']})
+            ap = {}
+            for i in range(0, len(ids), 500):
+                t = Gaia.launch_job_async('SELECT source_id, radius_flame, radius_gspphot, mass_flame, teff_gspphot, '
+                                          'ag_gspphot FROM gaiadr3.astrophysical_parameters WHERE source_id IN (%s)'
+                                          % ','.join(map(str, ids[i:i + 500]))).get_results()
+                ap.update({int(x['source_id']): x for x in t})
+            for col, src in (('rflame', 'radius_flame'), ('rgsp', 'radius_gspphot'), ('mflame', 'mass_flame'),
+                             ('tgsp', 'teff_gspphot'), ('ag', 'ag_gspphot')):
+                v = [ap[int(s)][src] if int(s) in ap else np.ma.masked for s in r['gsid']]
+                r[col] = MaskedColumn([0.0 if np.ma.is_masked(x) else float(x) for x in v],
+                                      mask=[np.ma.is_masked(x) for x in v])
+        except Exception as e2:                  # archive down or overloaded: classify without Gaia
+            print(f'Gaia DR3 cross-match skipped: {e}; {e2}')
+            return {}
     num = lambda v: None if np.ma.is_masked(v) else float(v)
     out = {}
     for row in sorted(r, key=lambda x: (int(x['sid']), float(x['gmag']) if not np.ma.is_masked(x['gmag']) else 99)):
@@ -340,54 +363,50 @@ def companion_mass(p_day, k1_kms, ecc, m1_sun):
     return m2
 
 
-def gaia_dr4(con, tics):
+def gaia_dr4(con, tics, workers=8):
     """{tic: dict} of the Gaia DR4 entry of each host (brightest source within GAIA4_RADIUS_DEG): every two-body orbit
     of nss_two_body_orbit (DR4 may give an SB1 and an astrometric solution for one source) and the period of
-    vari_eclipsing_binary, in the form gaia_test reads. Returns {} when the archive cannot be reached."""
-    import tempfile
-    from pathlib import Path
-    from astropy.table import Table
-    from astroquery.gaia import Gaia
+    vari_eclipsing_binary, in the form gaia_test reads. The host comes from one synchronous cone query per star, and
+    the orbits and eclipsing binaries from IN-list queries by source_id (the archive refuses long upload joins at
+    times). Returns {} when the archive cannot be reached."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .gaia_epoch import tap
     pos = positions(con, tics)
     if not pos:
         return {}
-    q = f"""SELECT u.sid, g.source_id AS gsid, g.phot_g_mean_mag AS gmag, o.solution_type AS orb, o.period,
-        o.eccentricity, o.semi_amplitude_primary AS k1, e.frequency AS ebfreq
-        FROM tap_upload.pos AS u JOIN gaiadr4.gaia_source AS g
-        ON 1=CONTAINS(POINT(u.ra, u.dec), CIRCLE(g.ra, g.dec, {GAIA4_RADIUS_DEG}))
-        LEFT JOIN gaiadr4.nss_two_body_orbit AS o ON o.source_id=g.source_id
-        LEFT JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id"""
-    items, rows = list(pos.items()), []
-    for i in range(0, len(items), 300):              # the archive refuses long uploads at times: chunks, with retries
-        f = Path(tempfile.mkdtemp()) / 'pos.xml'
-        Table(rows=[(k, *v) for k, v in items[i:i + 300]], names=('sid', 'ra', 'dec'),
-              dtype=('i8', 'f8', 'f8')).write(f, format='votable')
-        for k in range(5):
-            try:
-                rows += list(Gaia.launch_job_async(q, upload_resource=str(f), upload_table_name='pos').get_results())
-                break
-            except Exception as e:
-                if k == 4:
-                    print(f'Gaia DR4 cross-match skipped: {e}')
-                    return {}
-                time.sleep(30)
-    num = lambda v: None if np.ma.is_masked(v) else float(v)
-    best, out = {}, {}
-    for row in rows:                                 # the brightest source within the radius is the host
-        sid, gm = int(row['sid']), num(row['gmag']) if num(row['gmag']) is not None else 99
-        if sid not in best or gm < best[sid][1]:
-            best[sid] = (int(row['gsid']), gm)
-    for row in rows:
-        sid = int(row['sid'])
-        if int(row['gsid']) != best[sid][0]:
-            continue
+
+    def host(item):
+        sid, (ra, dec) = item
+        r = tap(f"SELECT source_id, phot_g_mean_mag AS gmag FROM gaiadr4.gaia_source "
+                f"WHERE 1=CONTAINS(POINT(ra, dec), CIRCLE({ra}, {dec}, {GAIA4_RADIUS_DEG}))")
+        r = [x for x in r if x['source_id']]
+        return sid, (min(r, key=lambda x: float(x['gmag']) if x['gmag'] else 99.0)['source_id'] if r else None)
+    try:
+        with ThreadPoolExecutor(workers) as ex:      # the brightest source within the radius is the host
+            hosts = {sid: int(g) for sid, g in ex.map(host, pos.items()) if g}
+        ids = sorted(set(hosts.values()))
+        orb, eb = {}, {}
+        for i in range(0, len(ids), 400):
+            inl = ','.join(map(str, ids[i:i + 400]))
+            for x in tap('SELECT source_id, solution_type AS orb, period, eccentricity, semi_amplitude_primary AS k1 '
+                         f'FROM gaiadr4.nss_two_body_orbit WHERE source_id IN ({inl})'):
+                orb.setdefault(int(x['source_id']), []).append(x)
+            for x in tap(f'SELECT source_id, frequency FROM gaiadr4.vari_eclipsing_binary WHERE source_id IN ({inl})'):
+                eb[int(x['source_id'])] = x
+    except RuntimeError as e:
+        print(f'Gaia DR4 cross-match skipped: {e}')
+        return {}
+    num = lambda v: float(v) if v not in (None, '') else None
+    out = {}
+    for sid, gs in hosts.items():
         g = out.setdefault(sid, {'release': 'DR4', 'orbits': [], 'ebper': None, 'acc': None, 'ruwe': None})
-        if not np.ma.is_masked(row['orb']) and num(row['period']):
-            o = (str(row['orb']), num(row['period']), num(row['eccentricity']), num(row['k1']))
-            if o not in g['orbits']:
-                g['orbits'].append(o)
-        if num(row['ebfreq']):
-            g['ebper'] = 1 / num(row['ebfreq'])
+        for x in orb.get(gs, []):
+            if x['orb'] and num(x['period']):
+                o = (str(x['orb']), num(x['period']), num(x['eccentricity']), num(x['k1']))
+                if o not in g['orbits']:
+                    g['orbits'].append(o)
+        if gs in eb and num(eb[gs]['frequency']):
+            g['ebper'] = 1 / num(eb[gs]['frequency'])
     return out
 
 
@@ -1358,14 +1377,19 @@ def lc_checks(tics=None, status='ready', keep=False):
     import shutil
     from . import planets
     con = survey.db()
-    rows = con.execute('SELECT tic, period, t0, dur_h, depth_ppm FROM candidate WHERE status=?', (status,)).fetchall()
+    # the inspected candidates ('reviewed', 'review_user') are classified with the ready ones, so they are scanned too
+    sts = (status, 'reviewed', 'review_user') if status == 'ready' else (status,)
+    rows = con.execute(f'SELECT tic, period, t0, dur_h, depth_ppm FROM candidate WHERE status IN ({",".join("?" * len(sts))})',
+                       sts).fetchall()
     if tics:
         rows = [r for r in rows if r[0] in set(tics)]
     for tic, P, t0, dur, dep in rows:
         p = survey.FIND / sources.name_of(tic).replace(' ', '') / 'summary.json'
-        if not p.exists():
-            print(tic, 'no summary.json'); continue
-        s = json.loads(p.read_text())
+        # a candidate vetted on a remote host may lack its findings folder here: the database ephemeris serves, so that
+        # no candidate is left unscanned for want of a summary (24 ready candidates were, before 26 Nov 2026)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        s = json.loads(p.read_text()) if p.exists() else {'tic': tic, 'period_d': P, 't0_bjd': t0, 't14_h': dur,
+                                                           'depth_ppm': dep, 'note': 'summary from the candidate table'}
         P, t0 = s.get('period_d') or P, s.get('t0_bjd') or t0
         t14, dep = s.get('t14_h') or dur, s.get('depth_ppm') or dep
         work = survey.CACHE / f'cls_{tic}'
@@ -1381,15 +1405,16 @@ def lc_checks(tics=None, status='ready', keep=False):
                     ser = planets.series(author, path)
                     if ser is not None:
                         data.setdefault(unit, {})[author] = ser
-                main = [(d.get('QLP') or d.get('TESS-SPOC') or d.get('SPOC') or d.get('Kepler') or d.get('K2SFF'))
-                        for d in data.values()]
-                main = [m for m in main if m is not None]
+                main = [(u, d.get('QLP') or d.get('TESS-SPOC') or d.get('SPOC') or d.get('Kepler') or d.get('K2SFF'))
+                        for u, d in data.items()]
+                main = [(u, m) for u, m in main if m is not None]
                 if not main:
                     raise RuntimeError('no light curves')
-                T = np.concatenate([m[0] for m in main]); Y = np.concatenate([m[1] for m in main])
-                o = np.argsort(T); T, Y = T[o], Y[o]
-                if keep:
-                    np.savez_compressed(cached, T=T, Y=Y)
+                T = np.concatenate([m[0] for _, m in main]); Y = np.concatenate([m[1] for _, m in main])
+                U = np.concatenate([np.full(m[0].size, u) for u, m in main])    # unit (sector, campaign, quarter)
+                o = np.argsort(T); T, Y, U = T[o], Y[o], U[o]
+                if keep:    # also read by occulta.fpp and occulta.sheets
+                    np.savez_compressed(cached, T=T, Y=Y, U=U)
             t0b = t0 - planets.BTJD if t0 > 2e6 else t0
             teff = stellar_teff(con, tic) or 5750.0
             s['secondary_any'] = secondary_scan(T, Y, P, t0b, t14, dep, teff)
@@ -1614,8 +1639,18 @@ def main(argv):
                     'sampling with dynesty, which also gives the evidence of the transit against a flat light curve')
     ap.add_argument('--gaia-dr4', action='store_true', help='only the Gaia DR4 orbit and eclipsing-binary test on the '
                     'classified candidates (status ready, reviewed, review_user)')
+    ap.add_argument('--gaia-epoch', action='store_true', help='only the Gaia DR4 epoch tests (epoch photometry of host '
+                    'and neighbours, epoch RVS orbit at the transit phase, DR4 FLAME radius; occulta.gaia_epoch) on the '
+                    'classified candidates')
+    ap.add_argument('--cache', help='with --gaia-epoch: folder of the cached DR4 cones, epoch data and radii '
+                    '(default <home>/data/cache/gaia_dr4)')
+    ap.add_argument('--dry-run', action='store_true', help='with --gaia-epoch: report the changes, write nothing')
     ap.add_argument('tic', type=int, nargs='*')
     a = ap.parse_args(argv)
+    if a.gaia_epoch:
+        from . import gaia_epoch, paths
+        gaia_epoch.recheck(a.cache or paths.HOME / 'data' / 'cache' / 'gaia_dr4', dry=a.dry_run)
+        return
     if a.gaia_dr4:
         gaia_recheck()
         return

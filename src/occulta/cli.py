@@ -15,6 +15,8 @@ OCCULTA_HOME, or the current directory), which holds the database, the cache, an
     occulta classify [--status ready] [TIC ...]    object type of vetted candidates from TIC v8.2 radii
     occulta recovered [--catalogues DIR]           ready candidates already listed in a catalogue (same period or harmonic)
     occulta screen [--apply]                       final false-detection screen of the ready set (reason code per rejection)
+    occulta fpp [--workers N] [TIC ...]            TRICERATOPS false-positive probabilities of the planet candidates
+    occulta sheets [--out DIR] [TIC ...]           one diagnostic sheet (PDF) per reported candidate
 """
 import argparse
 import os
@@ -34,6 +36,7 @@ BINARY_TOOLS = {
     'lighttime': ('lighttime', 'fit eclipse times with the light-travel time of a Gaia orbit: TIC P T0 POUT E TPERI A B F G [PNG]'),
     'lighttime-scan': ('lighttime_scan', 'scan outer periods of a light-travel-time term: TIC P T0 [POUT ...]'),
     'dips': ('dips', 'list every dip of a star, sector by sector: TIC [K]'),
+    'precession': ('precession', 'depth systematics, per-sector eclipse model and apsidal rate: TIC RA DEC P T0 [M1 M2 K2_1 K2_2]'),
     'report': ('report', 'parameter table and figure for a report: TIC ...'),
     'catalogue': ('catalogue', 'rebuild the catalogue of reviewed binaries'),
     'rerun': ('rerun', 're-analyse binaries at their adopted periods: [--divide N] [TIC ...] (no TIC: every analysed star)'),
@@ -85,7 +88,9 @@ def main(argv=None):
                        ('singles', 'single transits and aperiodic dippers (occulta singles --help)'),
                        ('classify', 'object type of vetted candidates (occulta classify --help)'),
                        ('recovered', 'ready candidates already catalogued (occulta recovered --help)'),
-                       ('screen', 'final false-detection screen (occulta screen --help)')):
+                       ('screen', 'final false-detection screen (occulta screen --help)'),
+                       ('fpp', 'TRICERATOPS false-positive probabilities (occulta fpp --help)'),
+                       ('sheets', 'diagnostic sheet per candidate (occulta sheets --help)')):
         sp.add_parser(name, help=text, add_help=False).add_argument('args', nargs=argparse.REMAINDER)
     b = sp.add_parser('binaries', help='eclipsing-binary hunting',
                       description='\n'.join(f'  {k:15s} {d}' for k, (_, d) in BINARY_TOOLS.items()),
@@ -93,7 +98,7 @@ def main(argv=None):
     b.add_argument('tool', choices=list(BINARY_TOOLS))
     b.add_argument('args', nargs=argparse.REMAINDER)
     a, extra = ap.parse_known_args(argv)
-    if extra and a.cmd in ('rogues', 'moons', 'singles', 'classify', 'recovered', 'screen', 'ztf', 'reproduce'):
+    if extra and a.cmd in ('rogues', 'moons', 'singles', 'classify', 'recovered', 'screen', 'ztf', 'reproduce', 'fpp', 'sheets'):
         a.args = extra + a.args                  # an option first ("rogues --help") is not taken by REMAINDER
     elif extra:
         ap.error('unrecognized arguments: ' + ' '.join(extra))
@@ -108,7 +113,7 @@ def main(argv=None):
     # the working directory is fixed only now, so that every module sees the same one
     from . import paths
     asks_help = bool(set(getattr(a, 'args', None) or []) & {'-h', '--help'})
-    if a.cmd in ('survey', 'planets', 'binaries', 'rogues', 'moons', 'singles', 'classify', 'recovered', 'screen') and not asks_help and not (a.home or os.environ.get('OCCULTA_HOME'))             and not (Path.cwd() / 'config.json').exists():
+    if a.cmd in ('survey', 'planets', 'binaries', 'rogues', 'moons', 'singles', 'classify', 'recovered', 'screen', 'fpp', 'sheets') and not asks_help and not (a.home or os.environ.get('OCCULTA_HOME'))             and not (Path.cwd() / 'config.json').exists():
         sys.exit(f'There is no occulta working directory here ({Path.cwd()}). Create one with "occulta init" '
                  '(in an empty folder), or point to an existing one with --home FOLDER or the environment '
                  'variable OCCULTA_HOME.')
@@ -132,7 +137,7 @@ def main(argv=None):
     elif a.cmd == 'ztf':
         from . import ztf
         ztf.main(a.args)
-    elif a.cmd in ('rogues', 'moons', 'singles', 'classify', 'recovered', 'screen'):
+    elif a.cmd in ('rogues', 'moons', 'singles', 'classify', 'recovered', 'screen', 'fpp', 'sheets'):
         import importlib
         importlib.import_module(f'occulta.{a.cmd}').main(a.args)
     elif a.cmd == 'planets':

@@ -30,7 +30,8 @@ HALF_ODD_EVEN_SIGMA = 3.0  # P/2 is kept only if its two parities agree in depth
 V_MIN_CADENCES = 8.0       # the V-shape cut is used only if the transit spans this many median exposures: a rounded (limb-darkened) or timing-smeared transit of fewer cadences always fits as a V
 V_PREFER_SIGMA = 3.0       # V-shape cut: the V (ingress = half the transit) must beat a flat-bottomed transit by this many sigma (delta chi2 = sigma^2) after cadence integration
 SEC_HALF_SIGMA = 2.0       # a secondary eclipse rejects the candidate only if each half of the data (early, late) also shows it at this significance
-RUWE_MAX = 1.4             # Gaia DR3 RUWE above this marks a poor single-star astrometric fit (Lindegren et al. 2021). In a transit host it mostly comes from a wide bound companion, which does not make the transit false (Ziegler et al. 2020; Belokurov et al. 2020), so it is a note that lowers the score, not a rejection; the Gaia orbit, radial-velocity, ZTF and blend tests of classify look for the companion that could be the eclipsed star
+ODD_EVEN_SIGMA = 7.0       # odd and even transits must differ by more than this many sigma to reject. The first choice, 3 sigma, rejected 14 per cent of the injected planets that reached the vetting at their true period (full-chain injection test, 355 trials, data/chain_20261127.jsonl): the formal errors of the box depths ignore red noise, so the statistic has a heavy tail on real light curves. 7 sigma loses 4.5 per cent, and none of the 15 inverted or block-scrambled light curves that reach the vetting passes it at either value
+RUWE_MAX = 1.4            # Gaia DR3 RUWE above this marks a poor single-star astrometric fit (Lindegren et al. 2021). In a transit host it mostly comes from a wide bound companion, which does not make the transit false (Ziegler et al. 2020; Belokurov et al. 2020), so it is a note that lowers the score, not a rejection; the Gaia orbit, radial-velocity, ZTF and blend tests of classify look for the companion that could be the eclipsed star
 GAIA_TRIES = 3             # the ESA archive often refuses a synchronous job (503, queue full): retry before giving up
 VET_LIMIT_S = 900      # a period search that takes longer marks the candidate vet_error instead of blocking the run
 
@@ -54,15 +55,38 @@ def fetch_all(sid, workdir):
         unit = 3000 + num if author == 'Kepler' else 2000 + num if author == 'K2SFF' else num
         uri = str(tab['dataURI'][i])
         path = Path(workdir) / uri.split('/')[-1]
-        try:
-            r = requests.get('https://mast.stsci.edu/api/v0.1/Download/file', params={'uri': uri}, timeout=300)
-            if r.status_code != 200 or r.content[:6] != b'SIMPLE':
-                continue
-            path.write_bytes(r.content)
-        except Exception:
+        r = _download(uri)
+        if r is None:
             continue
+        path.write_bytes(r)
         out.append((author, unit, str(path)))
     return out
+
+
+S3_HLSP = 'https://stpubdata.s3.amazonaws.com/mast/hlsp/'
+
+
+def _download(uri, tries=6):
+    """FITS bytes of one MAST product: the public AWS copy first (no rate limit), then MAST with back-off on 429/503.
+    Before this, a 429 from MAST made the any-phase secondary scan of 128 ready candidates fail silently
+    (summary.json secondary_any 'secondary scan failed: 429 Client Error'), and they were counted as not scannable."""
+    import random, requests
+    if uri.startswith('mast:HLSP/'):
+        try:
+            r = requests.get(S3_HLSP + uri.split('mast:HLSP/', 1)[1], timeout=300)
+            if r.status_code == 200 and r.content[:6] == b'SIMPLE':
+                return r.content
+        except Exception:
+            pass
+    for k in range(tries):
+        try:
+            r = requests.get('https://mast.stsci.edu/api/v0.1/Download/file', params={'uri': uri}, timeout=300)
+        except Exception:
+            time.sleep(10 * (k + 1)); continue
+        if r.status_code in (429, 503):
+            time.sleep(20 * (k + 1) + 20 * random.random()); continue
+        return r.content if r.status_code == 200 and r.content[:6] == b'SIMPLE' else None
+    raise RuntimeError(f'MAST download of {uri} still rate-limited after {tries} tries')
 
 
 def series(author, path):
@@ -181,6 +205,41 @@ def refine_period(T, Y, P, T0, dur_d):
     return q, float(t0 + np.round((0.5 * (T[0] + T[-1]) - t0) / q) * q)
 
 
+VIZIER_MIRRORS = ('vizier.cds.unistra.fr', 'vizier.cfa.harvard.edu', 'vizier.nao.ac.jp')
+
+
+def _vizier(cat, cols, **par):
+    """VOTable query of one VizieR catalogue, trying the mirrors in turn; an astropy Table."""
+    import io, requests
+    from astropy.io.votable import parse_single_table
+    last = None
+    for host in VIZIER_MIRRORS:
+        try:
+            r = requests.get(f'https://{host}/viz-bin/votable', params={'-source': cat, '-out': cols, '-out.max': 'unlimited', **par},
+                             timeout=120)
+            if r.status_code == 200 and b'<VOTABLE' in r.content[:2000]:
+                try:
+                    return parse_single_table(io.BytesIO(r.content)).to_table()
+                except IndexError:          # a VOTable without a table: no row matched
+                    from astropy.table import Table
+                    return Table()
+            last = f'{host} {r.status_code}'
+        except Exception as e:
+            last = f'{host} {e!r}'
+    raise RuntimeError(f'VizieR {cat}: {last}')
+
+
+def gaia_vizier(ra, dec, radius_arcsec):
+    """Gaia DR3 sources within the radius from VizieR (I/355/gaiadr3), renamed to the gaia_source column names."""
+    t = _vizier('I/355/gaiadr3', 'Source,RA_ICRS,DE_ICRS,Gmag,RUWE,NSS,VarFlag,_r', **{'-c': f'{ra} {dec}', '-c.rs': radius_arcsec})
+    for a_, b_ in (('Source', 'source_id'), ('RA_ICRS', 'ra'), ('DE_ICRS', 'dec'), ('Gmag', 'phot_g_mean_mag'),
+                   ('RUWE', 'ruwe'), ('NSS', 'non_single_star'), ('VarFlag', 'phot_variable_flag'), ('_r', 'sep')):
+        t.rename_column(a_, b_)
+    if t['sep'].unit is not None and str(t['sep'].unit) == 'arcmin':
+        t['sep'] = t['sep'] * 60
+    return t
+
+
 def gaia_checks(ra, dec, gaia_id, depth):
     out = {}
     try:
@@ -188,13 +247,16 @@ def gaia_checks(ra, dec, gaia_id, depth):
         q = f"""SELECT source_id, ra, dec, phot_g_mean_mag, ruwe, non_single_star, phot_variable_flag,
                DISTANCE(POINT({ra},{dec}), POINT(ra,dec))*3600 AS sep
                FROM gaiadr3.gaia_source WHERE 1=CONTAINS(POINT(ra,dec), CIRCLE({ra},{dec},{60/3600}))"""
+        via_vizier = False
         for i in range(GAIA_TRIES):
             try:
                 tab = Gaia.launch_job(q).get_results()
                 break
             except Exception:
                 if i == GAIA_TRIES - 1:
-                    raise
+                    # the ESA archive is down (maintenance): the same Gaia DR3 columns from the VizieR mirrors
+                    tab, via_vizier = gaia_vizier(ra, dec, 60), True
+                    break
                 time.sleep(10 * (i + 1))
         tab.sort('sep')
         # the TIC's own Gaia identifier names the target (a high-proper-motion star can lie farther away than a neighbour)
@@ -217,8 +279,12 @@ def gaia_checks(ra, dec, gaia_id, depth):
                 blends.append({'sep_arcsec': round(float(r['sep']), 1), 'dG': round(float(r['phot_g_mean_mag']) - g0, 2),
                                'eclipse_needed': round(need, 3)})
         out['possible_blends'] = blends
-        eb = Gaia.launch_job(f"SELECT source_id FROM gaiadr3.vari_eclipsing_binary WHERE source_id={int(tgt['source_id'])}").get_results()
-        out['gaia_eb'] = len(eb) > 0
+        if via_vizier:
+            out['gaia_eb'] = len(_vizier('I/358/veb', 'Source', **{'Source': str(int(tgt['source_id']))})) > 0
+            out['gaia_via'] = 'VizieR mirror'
+        else:
+            eb = Gaia.launch_job(f"SELECT source_id FROM gaiadr3.vari_eclipsing_binary WHERE source_id={int(tgt['source_id'])}").get_results()
+            out['gaia_eb'] = len(eb) > 0
     except Exception as e:
         out['error'] = repr(e)[:150]
     return out
@@ -480,7 +546,8 @@ def vet(con, tic, findings):
         elif shape > 0.8:
             notes.append(f'ingress fraction {shape:.2f}, V preferred over a flat bottom at {np.sqrt(max(v_pref, 0)):.1f} sigma, {t14 / np.median(EXPO[w]):.1f} cadences in transit: '
                          + ('the V does not beat a flat bottom' if resolved else 'ingress not resolved') + ', V-shape cut not applied')
-        if np.isfinite(oe_sig) and oe_sig > 3: reasons.append(f'odd/even depth differ at {oe_sig:.1f} sigma')
+        if np.isfinite(oe_sig) and oe_sig > ODD_EVEN_SIGMA: reasons.append(f'odd/even depth differ at {oe_sig:.1f} sigma')
+        elif np.isfinite(oe_sig) and oe_sig > 3: notes.append(f'odd and even depths differ by {oe_sig:.1f} sigma, within the {ODD_EVEN_SIGMA:.0f} sigma tolerance')
         if np.isfinite(sec_sig) and sec_sig > 3:
             if sec_consistent: reasons.append(f'secondary eclipse at {sec_sig:.1f} sigma')
             else: notes.append(f'secondary at {sec_sig:.1f} sigma not confirmed in both halves of the data ({", ".join(f"{h:.1f}" for h in half_sig)} sigma): not used')

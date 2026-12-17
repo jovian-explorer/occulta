@@ -356,14 +356,12 @@ def tic_positions(sids):
     return out
 
 
-def fetch_dr4(cands, out, chunk=1, workers=8, tap=None):
-    """Gaia DR4 eclipsing binaries (vari_eclipsing_binary) within BLEND_ARCSEC of each candidate position, by upload
-    cross-match at the ESA archive (or at the TAP service tap, such as the ARI Heidelberg mirror). The default is one
-    synchronous cone query per star, which the archive serves when it refuses wide upload joins (HTTP 500); a chunk of
-    several stars is an upload join, retried and then split in halves down to single stars. Every finished chunk is
-    kept in <out>.parts/, so that a rerun after an archive outage queries only the missing ones. Writes out (CSV)."""
+def fetch_dr4(cands, out, workers=8, tap=None):
+    """Gaia DR4 eclipsing binaries (vari_eclipsing_binary) within BLEND_ARCSEC of each candidate position: one
+    synchronous cone query per star at the ESA archive (or at the TAP service tap, such as the ARI Heidelberg mirror),
+    which the archive serves when it refuses wide upload joins (HTTP 500). Every finished star is kept in <out>.parts/,
+    so that a rerun after an archive outage queries only the missing ones. Writes out (CSV)."""
     import hashlib
-    import tempfile
     import time
     from concurrent.futures import ThreadPoolExecutor
     from astropy.table import Table, vstack
@@ -372,49 +370,38 @@ def fetch_dr4(cands, out, chunk=1, workers=8, tap=None):
         svc = TapPlus(url=tap)
     else:
         from astroquery.gaia import Gaia as svc
-    q = f"""SELECT u.sid, g.source_id, 3600*DISTANCE(POINT(u.ra, u.dec), POINT(g.ra, g.dec)) AS sep_arcsec,
-        e.frequency AS ebfreq, e.reference_time AS ebt0
-        FROM tap_upload.pos AS u JOIN gaiadr4.gaia_source AS g
-        ON 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE(u.ra, u.dec, {BLEND_ARCSEC / 3600}))
-        JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id"""
     cache = Path(str(out) + '.parts')
     cache.mkdir(exist_ok=True)
     cols = ('sid', 'source_id', 'sep_arcsec', 'ebfreq', 'ebt0')
 
-    def run(part):
-        key = cache / (hashlib.sha1(','.join(str(c['tic']) for c in part).encode()).hexdigest()[:16] + '.csv')
+    def run(c):
+        key = cache / (hashlib.sha1(str(c['tic']).encode()).hexdigest()[:16] + '.csv')
         if key.exists():
             return [Table.read(key, format='csv')] if key.stat().st_size > len(','.join(cols)) + 2 else []
-        f = Path(tempfile.mkdtemp()) / 'pos.xml'
-        Table(rows=[(c['tic'], c['ra'], c['dec']) for c in part], names=('sid', 'ra', 'dec'),
-              dtype=('i8', 'f8', 'f8')).write(f, format='votable')
-        c0 = part[0]
-        one = f"""SELECT {c0['tic']} AS sid, g.source_id,
-            3600*DISTANCE(POINT({c0['ra']}, {c0['dec']}), POINT(g.ra, g.dec)) AS sep_arcsec,
+        one = f"""SELECT {c['tic']} AS sid, g.source_id,
+            3600*DISTANCE(POINT({c['ra']}, {c['dec']}), POINT(g.ra, g.dec)) AS sep_arcsec,
             e.frequency AS ebfreq, e.reference_time AS ebt0
             FROM gaiadr4.gaia_source AS g JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id
-            WHERE 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE({c0['ra']}, {c0['dec']}, {BLEND_ARCSEC / 3600}))"""
+            WHERE 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE({c['ra']}, {c['dec']}, {BLEND_ARCSEC / 3600}))"""
+        err = None
         for k in range(3):
             try:
-                t = (svc.launch_job(one).get_results() if len(part) == 1 else
-                     svc.launch_job_async(q, upload_resource=str(f), upload_table_name='pos').get_results())
+                t = svc.launch_job(one).get_results()
                 (t if len(t) else Table(names=cols)).write(key, format='csv', overwrite=True)
                 return [t] if len(t) else []
             except Exception as e:
                 err = e
                 time.sleep(10)
-        if len(part) == 1:
-            raise RuntimeError(f"Gaia DR4 query failed for {part[0]['tic']}: {err}")
-        h = len(part) // 2
-        return run(part[:h]) + run(part[h:])
+        raise RuntimeError(f"Gaia DR4 query failed for {c['tic']}: {err}")
 
     pos = [c for c in cands if c.get('ra') is not None]
     parts, done = [], 0
     with ThreadPoolExecutor(workers) as ex:          # the archive answers slowly but in parallel
-        for got in ex.map(run, [pos[i:i + chunk] for i in range(0, len(pos), chunk)]):
+        for got in ex.map(run, pos):
             parts += got
             done += 1
-            print(f'Gaia DR4: chunk {done} of {-(-len(pos) // chunk)} done', flush=True)
+            if done % 50 == 0 or done == len(pos):
+                print(f'Gaia DR4: {done} of {len(pos)} stars done', flush=True)
     keep = [x[list(cols)] for x in parts if len(x)]
     t = vstack(keep) if keep else Table(names=cols)
     t.write(out, format='csv', overwrite=True)

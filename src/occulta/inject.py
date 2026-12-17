@@ -106,3 +106,150 @@ def run(path, fmt='qlp', n=5, seed=0):
                     'bls_snr': bls['snr'] if bls else np.nan, 'bls_oe': bls['oddeven_sig'] if bls else np.nan,
                     'ev_max': max([e['snr'] for e in events], default=0.0)})
     return out
+
+
+# ---- the whole chain: detection, vetting and classification (reviewer test of 26 Nov 2026) ----------------------------
+AUTH_ORDER = ('QLP', 'TESS-SPOC', 'SPOC', 'Kepler', 'K2SFF')
+
+
+def hook(mode, rng=None, P=None, t0=None, depth=None, dur_h=None, block_d=0.5):
+    """FLUX_HOOK for lightcurves.read_lc. 'inject' multiplies a transit into the raw flux; 'invert' reflects the flux
+    about its median, so that every dip becomes a brightening; 'scramble' shuffles blocks of block_d days within each
+    light curve, which keeps the noise and variability on shorter time scales but breaks every ephemeris."""
+    seeds = {}
+
+    def f(path, t, flux):
+        if mode == 'inject':
+            return flux * model(t, P, t0, depth, dur_h)
+        if mode == 'invert':
+            return 2 * np.median(flux) - flux
+        if mode == 'scramble':
+            r = np.random.default_rng(seeds.setdefault(path, int(rng.integers(1 << 31))))
+            b = np.floor((t - t[0]) / block_d).astype(int)
+            order = r.permutation(np.unique(b))
+            return np.concatenate([flux[b == k] for k in order])
+        return flux
+    return f
+
+
+def detect(files):
+    """Survey detection on the light curves [(author, unit, path)]: per-unit event search and BLS on one light curve
+    per unit (QLP first, as in the survey), then the promotion rules of survey.promote. Returns a candidate dict or None."""
+    by = {}
+    for a, u, pth in files:
+        by.setdefault(u, {})[a] = pth
+    ev, bl = [], []
+    for u, d in by.items():
+        a = next((x for x in AUTH_ORDER if x in d), None)
+        if a is None:
+            continue
+        fmt = {'QLP': 'qlp', 'K2SFF': 'k2sff', 'Kepler': 'kepler'}.get(a, 'spoc')
+        try:
+            t, f, bkg, cx, cy, _ = L.read_lc(d[a], fmt)
+            if t.size < 300:
+                continue
+            events, bls, inv, _ = search(t, f, bkg, cx, cy)
+        except Exception:
+            continue
+        ev += [(u, e['t0'], e['dur_h'], e['depth_ppm'], e['snr'], e['flags']) for e in events
+               if e['snr'] >= CFG['event_snr'] and e['flags'] in ('', 'edge') and e['snr'] >= CFG['inv_ratio'] * inv]
+        if bls and bls['ntr'] >= 3 and bls['oddeven_sig'] < 3 and bls['snr'] >= CFG['bls_snr'] and bls['sde'] >= CFG['bls_sde']:
+            bl.append((u, bls))
+    if len(ev) >= 2 and any(e[5] == '' for e in ev):
+        ev.sort(key=lambda e: -e[4])
+        ref = ev[0]
+        grp = []
+        for e in ev:
+            if 0.6 < e[3] / ref[3] < 1.6 and 0.5 <= e[2] / ref[2] <= 2.0 and all(abs(e[1] - g[1]) >= 0.5 for g in grp):
+                grp.append(e)
+        if len(grp) >= 2:
+            return dict(kind='multi', period=None, t0=min(e[1] for e in grp), dur_h=float(np.median([e[2] for e in grp])),
+                        depth_ppm=float(np.median([e[3] for e in grp])), snr=float(np.sqrt(sum(e[4] ** 2 for e in grp))),
+                        n_events=len(grp), sectors=','.join(str(e[0]) for e in grp))
+    if bl:
+        u, b = max(bl, key=lambda x: x[1]['snr'])
+        return dict(kind='bls', period=b['period'], t0=b['t0'], dur_h=b['dur_h'], depth_ppm=b['depth_ppm'], snr=b['snr'],
+                    n_events=b['ntr'], sectors=str(u))
+    return None
+
+
+def chain(sid, star, mode, home, seed=0, P=None, t0=None, depth=None, dur_h=None):
+    """One trial of the whole chain on star `sid` (star = ra, dec, tmag, teff, rad, mass, dist, gaia, contratio).
+    Returns a dict with the stage reached: 'not detected', 'vet_error', 'rejected', or the class of the photometric
+    classification (radius, duration, contact and any-phase secondary tests of occulta classify)."""
+    import shutil, json
+    from pathlib import Path
+    from . import planets, survey, classify, sources
+    work = Path(home) / 'chain' / f'{mode}_{sid}_{seed}'
+    lc = work / 'lc'
+    lc.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    out = dict(sid=sid, mode=mode, seed=seed, P=P, t0=t0, depth_ppm=(depth or 0) * 1e6, dur_h=dur_h)
+    real_fetch = planets.fetch_all
+    try:
+        files = real_fetch(sid, lc)
+        if not files:
+            out['stage'] = 'no light curves'; return out
+        L.FLUX_HOOK = hook(mode, rng, P, t0, depth, dur_h)
+        c = detect(files)
+        if c is None:
+            out['stage'] = 'not detected'; return out
+        out.update({'det_' + k: v for k, v in c.items()})
+        con = survey.db(':memory:')
+        con.execute('INSERT INTO tic VALUES (?,?,?,?,?,?,?,?,?,?)', (sid, *star))
+        con.execute('INSERT INTO candidate VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (sid, c['kind'], c['period'], c['t0'], c['dur_h'], c['depth_ppm'], c['snr'], c['n_events'],
+                     c['sectors'], 'new', None, '', '', None))
+        planets.fetch_all = lambda s_, w_: files       # the vetting reads the same (transformed) files
+        planets.vet(con, sid, str(work / 'findings'))
+        st, Pv, t0v, dv, depv, notes = con.execute('SELECT status, period, t0, dur_h, depth_ppm, notes FROM candidate').fetchone()
+        out.update(vet_status=st, vet_P=Pv, vet_t0=t0v, vet_dur_h=dv, vet_depth_ppm=depv, vet_notes=(notes or '')[:400])
+        if st != 'ready':
+            out['stage'] = 'vet_error' if st == 'vet_error' else 'rejected'; return out
+        sm = json.loads((work / 'findings' / sources.name_of(sid).replace(' ', '') / 'summary.json').read_text())
+        rs, m1 = star[4], star[5]
+        t, why = classify.label(depv, rs, sm.get('odd_even_sigma', np.nan) or np.nan, sm.get('secondary_sigma', np.nan) or np.nan)
+        ceb, _ = classify.contact_test(dv, Pv)
+        if ceb:
+            t = 'eclipsing binary'
+        long_, _ = classify.duration_test(dv, Pv, classify.stellar_density(rs, m1), depv or 0)
+        if long_ and t in ('planet', 'brown dwarf or low-mass star'):
+            t = 'unclassified'
+        T, Y = [], []
+        for a, u, pth in files:
+            ser = planets.series(a, pth)
+            if ser is not None:
+                T.append(ser[0]); Y.append(ser[1])
+        T, Y = np.concatenate(T), np.concatenate(Y)
+        o = np.argsort(T)
+        sa = classify.secondary_scan(T[o], Y[o], Pv, t0v, dv, depv, star[3] or 5750.0)
+        eb, _ = classify.lc_test(sa, {})
+        if eb:
+            t = 'eclipsing binary'
+        if t in ('planet', 'brown dwarf or low-mass star') and rs:
+            aeb, _ = classify.alias_test(Pv, depv, rs)
+            if aeb:
+                t = 'eclipsing binary'
+        out['stage'] = t
+        if P:
+            out['period_ok'] = bool(any(abs(Pv / (P * h) - 1) < 0.01 for h in (0.5, 1.0, 2.0, 1 / 3, 3.0)))
+        return out
+    except Exception as e:
+        out['stage'] = 'error'; out['error'] = f'{type(e).__name__}: {e}'[:300]; return out
+    finally:
+        L.FLUX_HOOK = None
+        planets.fetch_all = real_fetch
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def draw_planet(rng, rad, mass, span):
+    """Injected planet for the chain test: log-uniform period 0.5-20 d (at most half the baseline), log-uniform radius
+    0.3-1.8 R_J, impact parameter 0-0.8, duration from the host density for a circular orbit."""
+    P = float(np.exp(rng.uniform(np.log(0.5), np.log(min(20.0, max(1.0, span / 2))))))
+    rp = float(np.exp(rng.uniform(np.log(0.3), np.log(1.8)))) * 0.10045   # R_J in R_sun
+    b = rng.uniform(0, 0.8)
+    a_r = 215.03 * (mass * (P / 365.25) ** 2) ** (1 / 3) / rad
+    k = rp / rad
+    arg = np.sqrt(max((1 + k) ** 2 - b ** 2, 1e-6)) / (a_r * np.sqrt(1 - (b / a_r) ** 2))
+    dur_h = float(P / np.pi * np.arcsin(min(arg, 1.0)) * 24)
+    return P, float(k ** 2), max(dur_h, 0.5), rp / 0.10045
