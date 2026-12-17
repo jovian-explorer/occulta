@@ -94,6 +94,7 @@ def test_gaia_checks_retry_a_refused_query(monkeypatch):
     monkeypatch.setattr(planets.time, 'sleep', lambda s: None)
     assert planets.gaia_checks(10.0, 20.0, '1', 0.05)['ruwe'] == 2.0
     mod.Gaia.launch_job = staticmethod(lambda q: (_ for _ in ()).throw(RuntimeError('Error 503')))
+    monkeypatch.setattr(planets, 'gaia_vizier', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('VizieR down')))
     assert 'error' in planets.gaia_checks(10.0, 20.0, '1', 0.05)
 
 
