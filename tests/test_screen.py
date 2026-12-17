@@ -128,3 +128,54 @@ def test_blended_neighbour_and_known_variable():
           'name': 'V1', 'cls': 'RRC', 'ref': '', 'bib': ''}
     assert recovered.decide(recovered.match([c], [rr]))[7]['verdict'] == 'known_variable'
     assert recovered._btjd('0') is None and recovered._btjd('') is None and recovered._btjd('2459000.5') == 2000.5
+
+
+def test_exofop_toi_position_is_sexagesimal(tmp_path):
+    """TIC 30016083 lies 19.4 arcsec from TOI-2693.01 (TIC 30016082) at the same 1.3226 d period: the ExoFOP TOI
+    position is sexagesimal, and a candidate without a database position escaped every coordinate match (11 Dec 2026)."""
+    head = 'TIC ID,TOI,TFOPWG Disposition,RA,Dec,Epoch (BJD),Period (days)\n'
+    (tmp_path / 'exofop_toi.csv').write_text(head + '30016082,2693.01,PC,02:51:50.69,-15:37:57.8,2459167.861473,1.3225635\n'
+                                             '334597566,6020.01,FP,22:05:15.22,64:05:53.32,2459854.717427,9.109850688\n')
+    e = recovered.load(tmp_path)
+    assert abs(e[0]['ra'] - 42.96121) < 1e-4 and abs(e[0]['dec'] + 15.63272) < 1e-4
+    cands = [{'tic': 30016083, 'name': 'TIC 30016083', 'ra': 42.9666991618919, 'dec': -15.6317369404997,
+              'period': 1.3225626110259703, 't0': 1790.9307702360443, 'dur_h': 2.08},
+             {'tic': 334798921, 'name': 'TIC 334798921', 'ra': 331.33437375458, 'dec': 64.105245785093,
+              'period': 9.109422216994094, 't0': 1743.3937051090902, 'dur_h': 9.98}]
+    rows = recovered.match(cands, e)
+    got = {r['tic']: r for r in rows}
+    assert got[30016083]['cat_name'] == 'TOI-2693.01' and got[30016083]['how'] == 'blend' and got[30016083]['relation'] == 'P'
+    assert 19 < got[30016083]['sep'] < 20
+    assert got[334798921]['cat_name'] == 'TOI-6020.01' and 41 < got[334798921]['sep'] < 42
+    v = recovered.decide(rows)
+    assert v[30016083]['verdict'] == v[334798921]['verdict'] == 'recovered'
+    assert recovered._deg('-00:30:00') == -0.5 and recovered._deg('12.5') == 12.5
+
+
+def test_unvetted_tce_is_recorded_not_known(tmp_path):
+    (tmp_path / 'raven_nsfp09_table.csv').write_text('ticid,ra,dec,bls_per,bls_t0\n7,10.0,0.0,1.2732,100.0\n')
+    c = {'tic': 7, 'name': 'TIC 7', 'ra': 10.0, 'dec': 0.0, 'period': 1.2732, 't0': 100.0, 'dur_h': 2.0}
+    rows = recovered.match([c], recovered.load(tmp_path))
+    assert rows and rows[0]['kind'] == 'TCE' and rows[0]['relation'] == 'P'
+    assert recovered.decide(rows) == {}
+
+
+def test_gaia_dr4_eclipsing_binary_blend(tmp_path):
+    """A DR4 eclipsing binary within two pixels is the same signal only at a related period; within 3 arcsec it is
+    the star itself."""
+    (tmp_path / 'gaia_dr4_nb.csv').write_text('sid,source_id,sep_arcsec,ebfreq,ebt0\n7,1,20.0,0.3927,0\n7,2,30.0,0.11,0\n')
+    c = {'tic': 7, 'name': 'TIC 7', 'ra': 10.0, 'dec': 0.0, 'period': 5.0929, 't0': 100.0, 'dur_h': 2.0}
+    rows = recovered.match([c], recovered.load(tmp_path))
+    assert [(r['how'], r['relation']) for r in rows] == [('blend', '2P')]
+    assert recovered.decide(rows)[7]['verdict'] == 'recovered'
+
+
+def test_gaia_dr4_orbit_mass_logic():
+    from occulta import classify
+    g = {'release': 'DR4', 'orbits': [('AstroSpectroSB1', 288.9, 0.1, None), ('SB1', 8.10, 0.0, 30.0)],
+         'ebper': None, 'acc': None, 'ruwe': None}
+    eb, note = classify.gaia_test(g, 8.1, 1.0)
+    assert eb is True and 'Gaia DR4 SB1 orbit P 8.100 d' in note
+    eb, note = classify.gaia_test(dict(g, orbits=[('SB1', 8.10, 0.0, 3.0)]), 8.1, 1.0)   # M2 ~ 0.03 M_sun
+    assert eb == 'low'
+    assert classify.gaia_test(dict(g, orbits=[('SB1', 8.10, 0.0, 0.1)]), 8.1, 1.0)[0] is False   # planetary mass

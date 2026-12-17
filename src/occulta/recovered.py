@@ -10,7 +10,12 @@ The catalogues are read from one folder of plain files (fetch() writes them):
              KOI table; ExoFOP TOI and CTOI lists; the internal known table of the survey database
     EB:      Villanova TESS EB catalogue (Prsa et al. 2022), Kepler EB catalogue (Kirk et al. 2016), TESS Ten Thousand
              Catalog (Kostov et al. 2025), TESS OBAF eclipsing binaries, Gaia DR3 eclipsing binaries (period = 1 /
-             frequency), VSX eclipsing types and SIMBAD eclipsing-binary types (no period: star-level only)
+             frequency), Gaia DR4 eclipsing binaries within BLEND_ARCSEC (gaia_dr4_nb.csv, written by fetch_dr4),
+             VSX eclipsing types and SIMBAD eclipsing-binary types (no period: star-level only)
+    literature: T16 planet hunt (Roth et al. 2026, multi- and single-transit tables), the published FFI searches and
+             Kepler single-event lists copied into arxiv_entries.csv (optional t0, ra, dec columns)
+    TCE:     the RAVEN table of unvetted threshold-crossing events (Lafarga et al. 2026); such rows are written to the
+             match table for the record but never make a candidate known
 
 Matches are returned as a table with one row per (candidate, catalogue entry); decide() reduces it to one verdict per
 candidate: 'recovered' (period-compatible match), 'known_variable' (the period of a catalogued pulsator or rotator, or a
@@ -31,6 +36,7 @@ import numpy as np
 REL_TOL = 0.015            # fractional period agreement
 MATCH_ARCSEC = 10.0        # within this separation the catalogue star is the candidate star (3 TESS pixels would blend)
 BLEND_ARCSEC = 42.0        # two TESS pixels: a catalogued signal this close, at a related period, is the same signal blended
+GAIA_SAME_ARCSEC = 3.0     # a Gaia source this close is the candidate star itself
 RELATIONS = (('P', 1.0), ('2P', 2.0), ('P/2', 0.5), ('3P', 3.0), ('P/3', 1 / 3))
 EB_VSX = ('E', 'EA', 'EB', 'EW', 'EC', 'ED', 'ELL', 'GS', 'AR', 'D', 'DM', 'DS', 'DW', 'K', 'KE', 'KW', 'SD', 'DC', 'PN')
 EB_SIMBAD = ('EB*', 'Al*', 'bL*', 'WU*', 'EP*', 'EB?', 'Al?', 'SB*', 'SB?')
@@ -84,6 +90,20 @@ def _btjd(x):
     return v - 2457000 if v else None
 
 
+def _deg(x, hours=False):
+    """Decimal degrees from a decimal or a sexagesimal string ('02:51:50.69' in hours for RA, '-15:37:57.8' for Dec);
+    ExoFOP writes the TOI positions sexagesimal."""
+    s = str(x or '').strip()
+    if ':' not in s:
+        return _num(s)
+    try:
+        d, m, sec = (abs(float(v)) for v in s.split(':'))
+    except ValueError:
+        return None
+    v = (d + m / 60 + sec / 3600) * (15 if hours else 1)
+    return -v if s.startswith('-') else v
+
+
 def _num(x):
     try:
         v = float(x)
@@ -134,17 +154,29 @@ def load(folder):
             dec=_num(r['dec']), period=_num(r['pl_orbper']), t0=_btjd(r['pl_tranmid']),
             cls=f"TOI {r['tfopwg_disp']}", name=r['toidisplay'], ref='TESS Objects of Interest', bib='')
     for r in csvrows('exofop_toi.csv'):
-        add(cat='ExoFOP TOI', kind='planet candidate', id=int(r['TIC ID']), ra=_num(r.get('RA')), dec=_num(r.get('Dec')),
+        add(cat='ExoFOP TOI', kind='planet candidate', id=int(r['TIC ID']), ra=_deg(r.get('RA'), True), dec=_deg(r.get('Dec')),
             period=_num(r['Period (days)']), t0=_btjd(r['Epoch (BJD)']),
             cls=f"TOI {r.get('TFOPWG Disposition', '')}", name=f"TOI-{r['TOI']}", ref='ExoFOP TESS TOI list')
     for r in csvrows('exofop_ctoi.csv'):
-        add(cat='ExoFOP CTOI', kind='planet candidate', id=int(r['TIC ID']), ra=_num(r['RA']), dec=_num(r['Dec']),
+        add(cat='ExoFOP CTOI', kind='planet candidate', id=int(r['TIC ID']), ra=_deg(r['RA'], True), dec=_deg(r['Dec']),
             period=_num(r['Period (days)']), t0=_btjd(r['Transit Epoch (BJD)']),
             cls=f"CTOI {r.get('TFOPWG Disposition', '')}", name=f"CTOI {r['CTOI']}",
             ref=f"ExoFOP CTOI ({r.get('User', '')})")
-    for r in csvrows('arxiv_entries.csv'):                 # tables copied from arXiv sources (columns cat kind id period cls ref bib)
-        add(cat=r['cat'], kind=r['kind'], id=int(r['id']), ra=None, dec=None, period=_num(r['period']), cls=r['cls'],
-            name=f"TIC {r['id']}", ref=r['ref'], bib=r['bib'])
+    for r in csvrows('arxiv_entries.csv'):  # tables copied from papers (cat kind id period cls ref bib; optional t0 ra dec)
+        add(cat=r['cat'], kind=r['kind'], id=int(r['id']), ra=_num(r.get('ra')), dec=_num(r.get('dec')),
+            period=_num(r['period']), t0=_num(r.get('t0')), cls=r['cls'], name=r.get('name') or f"TIC {r['id']}",
+            ref=r['ref'], bib=r['bib'])
+    for f, tab in (('t16_candidates.tab', 'multi-transit'), ('t16_single.tab', 'single-transit')):
+        for r in csvrows(f):                    # T16 tables of the Harvard Dataverse (doi:10.7910/DVN/CWEUGW), BTJD epochs
+            add(cat=f'T16 planet hunt ({tab})', kind='planet candidate', id=int(r['TICID']), ra=_num(r.get('ra')),
+                dec=_num(r.get('dec')), period=_num(r.get('P_med')), t0=_num(r.get('Tc_med') or r.get('Tc')),
+                cls='T16 candidate', name=f"T16 TIC {r['TICID']}", ref='Roth et al. 2026', bib='2026ApJS..284...19R')
+    for f, kind, tab in (('raven_val_table.csv', 'planet', 'validated'), ('raven_vet_table.csv', 'planet candidate', 'vetted'),
+                         ('raven_nsfp09_table.csv', 'TCE', 'unvetted TCE')):
+        for r in csvrows(f):                    # RAVEN online tables (zenodo.org/records/19661443), BTJD epochs
+            add(cat=f'RAVEN ({tab})', kind=kind, id=int(r['ticid']), ra=_num(r['ra']), dec=_num(r['dec']),
+                period=_num(r['bls_per']), t0=_num(r['bls_t0']), cls=f'RAVEN {tab}', name=f"RAVEN TIC {r['ticid']}",
+                ref='Lafarga et al. 2026', bib='2026MNRAS.548..512L')
     for r in csvrows('k2pandc.csv'):
         add(cat='K2 planets and candidates', kind='planet candidate', ra=_num(r['ra']), dec=_num(r['dec']),
             period=_num(r['pl_orbper']), cls=r['disposition'].lower(), name=r['pl_name'], ref=r['disp_refname'])
@@ -174,12 +206,29 @@ def load(folder):
             add(cat='TESS OBAF eclipsing binaries', kind='EB', id=int(tic) if tic else None,
                 ra=_num(r.get('RAJ2000')), dec=_num(r.get('DEJ2000')), period=per, cls='EB',
                 name=f"TIC {int(tic)}" if tic else '', ref='IJspeert et al. 2024', bib='2024A&A...691A.242I')
+    # published FFI planet-candidate searches whose candidates did not all enter the TOI/CTOI lists (VizieR ASU files)
+    if (d / 'diamante2020.tsv').exists():
+        for r in _read_asu(d / 'diamante2020.tsv'):
+            add(cat='DIAmante (Montalto et al. 2020)', kind='planet candidate', id=int(r['TIC']), ra=_num(r['RA_ICRS']),
+                dec=_num(r['DE_ICRS']), period=_num(r['PBLS']), t0=_num(r['t0fit']), cls='DIAmante candidate',
+                name=f"TIC {int(r['TIC'])}", ref='Montalto et al. 2020', bib='2020MNRAS.498.1726M')
+    if (d / 'olmschenk2021.tsv').exists():
+        for r in _read_asu(d / 'olmschenk2021.tsv'):
+            add(cat='CNN search (Olmschenk et al. 2021)', kind='planet candidate', id=int(r['TIC']), ra=_num(r['_RA']),
+                dec=_num(r['_DE']), period=_num(r['Porb']), t0=_num(r['BJD']), cls='CNN candidate',
+                name=f"TIC {int(r['TIC'])}", ref='Olmschenk et al. 2021', bib='2021AJ....161..273O')
     for r in csvrows('gaia_nb.csv'):
         fq = _num(r.get('ebfreq'))
-        if fq and _num(r.get('sep_arcsec')) is not None and float(r['sep_arcsec']) <= 3.0:
+        if fq and _num(r.get('sep_arcsec')) is not None and float(r['sep_arcsec']) <= GAIA_SAME_ARCSEC:
             add(cat='Gaia DR3 eclipsing binaries', kind='EB', ra=None, dec=None, period=1 / fq, cls='EB',
                 name=f"Gaia DR3 {r['source_id']}", ref='Mowlavi et al. 2023', bib='2023A&A...674A..16M',
                 sid=int(r['sid']))
+    for r in csvrows('gaia_dr4_nb.csv'):      # fetch_dr4: DR4 eclipsing binaries within BLEND_ARCSEC of each candidate
+        fq = _num(r.get('ebfreq'))
+        if fq:
+            add(cat='Gaia DR4 eclipsing binaries', kind='EB', ra=None, dec=None, period=1 / fq, cls='EB',
+                name=f"Gaia DR4 {r['source_id']}", ref='Gaia Collaboration 2026', bib='arXiv:2612.06191',
+                sid=int(r['sid']), sep=_num(r['sep_arcsec']))
     p = d / 'vsx.tsv'
     if p.exists():
         for l in p.read_text(encoding='utf8', errors='ignore').splitlines():
@@ -223,8 +272,9 @@ def match(cands, entries, arcsec=MATCH_ARCSEC):
         hits = {}
         for e in byid.get(c['tic'], []):
             hits[id(e)] = (e, 'TIC', 0.0)
-        for e in bysid.get(c['tic'], []):
-            hits[id(e)] = (e, 'coord', None)
+        for e in bysid.get(c['tic'], []):        # queried around the candidate; Gaia DR4 rows carry their separation
+            s = e.get('sep')
+            hits[id(e)] = (e, 'coord' if s is None or s <= GAIA_SAME_ARCSEC else 'blend', s)
         for e in byname.get(c['name'], []):
             hits[id(e)] = (e, 'name', 0.0)
         if c.get('ra') is not None and len(pos):
@@ -284,6 +334,93 @@ def decide(rows):
     return out
 
 
+def tic_positions(sids):
+    """{sid: (ra, dec)} from the MAST TIC (TESS) or the MAST name resolver (KIC, EPIC) for candidates whose position
+    the survey database lacks; without a position a candidate escapes every coordinate and blend match."""
+    from astroquery.mast import Catalogs
+    from . import sources
+    out = {}
+    tess = [s for s in sids if sources.mission_of(s) == 'TESS']
+    for i in range(0, len(tess), 200):
+        for r in Catalogs.query_criteria(catalog='Tic', ID=tess[i:i + 200]):
+            out[int(r['ID'])] = (float(r['ra']), float(r['dec']))
+    for s in sids:
+        if sources.mission_of(s) != 'TESS':
+            try:
+                t = Catalogs.query_object(sources.name_of(s), catalog='Tic', radius=3 / 3600)
+                if len(t):
+                    r = t[int(np.argmin(t['dstArcSec']))]
+                    out[s] = (float(r['ra']), float(r['dec']))
+            except Exception as e:              # name not resolved
+                print(f'{sources.name_of(s)}: {e}')
+    return out
+
+
+def fetch_dr4(cands, out, chunk=1, workers=8, tap=None):
+    """Gaia DR4 eclipsing binaries (vari_eclipsing_binary) within BLEND_ARCSEC of each candidate position, by upload
+    cross-match at the ESA archive (or at the TAP service tap, such as the ARI Heidelberg mirror). The default is one
+    synchronous cone query per star, which the archive serves when it refuses wide upload joins (HTTP 500); a chunk of
+    several stars is an upload join, retried and then split in halves down to single stars. Every finished chunk is
+    kept in <out>.parts/, so that a rerun after an archive outage queries only the missing ones. Writes out (CSV)."""
+    import hashlib
+    import tempfile
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from astropy.table import Table, vstack
+    if tap:
+        from astroquery.utils.tap.core import TapPlus
+        svc = TapPlus(url=tap)
+    else:
+        from astroquery.gaia import Gaia as svc
+    q = f"""SELECT u.sid, g.source_id, 3600*DISTANCE(POINT(u.ra, u.dec), POINT(g.ra, g.dec)) AS sep_arcsec,
+        e.frequency AS ebfreq, e.reference_time AS ebt0
+        FROM tap_upload.pos AS u JOIN gaiadr4.gaia_source AS g
+        ON 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE(u.ra, u.dec, {BLEND_ARCSEC / 3600}))
+        JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id"""
+    cache = Path(str(out) + '.parts')
+    cache.mkdir(exist_ok=True)
+    cols = ('sid', 'source_id', 'sep_arcsec', 'ebfreq', 'ebt0')
+
+    def run(part):
+        key = cache / (hashlib.sha1(','.join(str(c['tic']) for c in part).encode()).hexdigest()[:16] + '.csv')
+        if key.exists():
+            return [Table.read(key, format='csv')] if key.stat().st_size > len(','.join(cols)) + 2 else []
+        f = Path(tempfile.mkdtemp()) / 'pos.xml'
+        Table(rows=[(c['tic'], c['ra'], c['dec']) for c in part], names=('sid', 'ra', 'dec'),
+              dtype=('i8', 'f8', 'f8')).write(f, format='votable')
+        c0 = part[0]
+        one = f"""SELECT {c0['tic']} AS sid, g.source_id,
+            3600*DISTANCE(POINT({c0['ra']}, {c0['dec']}), POINT(g.ra, g.dec)) AS sep_arcsec,
+            e.frequency AS ebfreq, e.reference_time AS ebt0
+            FROM gaiadr4.gaia_source AS g JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id
+            WHERE 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE({c0['ra']}, {c0['dec']}, {BLEND_ARCSEC / 3600}))"""
+        for k in range(3):
+            try:
+                t = (svc.launch_job(one).get_results() if len(part) == 1 else
+                     svc.launch_job_async(q, upload_resource=str(f), upload_table_name='pos').get_results())
+                (t if len(t) else Table(names=cols)).write(key, format='csv', overwrite=True)
+                return [t] if len(t) else []
+            except Exception as e:
+                err = e
+                time.sleep(10)
+        if len(part) == 1:
+            raise RuntimeError(f"Gaia DR4 query failed for {part[0]['tic']}: {err}")
+        h = len(part) // 2
+        return run(part[:h]) + run(part[h:])
+
+    pos = [c for c in cands if c.get('ra') is not None]
+    parts, done = [], 0
+    with ThreadPoolExecutor(workers) as ex:          # the archive answers slowly but in parallel
+        for got in ex.map(run, [pos[i:i + chunk] for i in range(0, len(pos), chunk)]):
+            parts += got
+            done += 1
+            print(f'Gaia DR4: chunk {done} of {-(-len(pos) // chunk)} done', flush=True)
+    keep = [x[list(cols)] for x in parts if len(x)]
+    t = vstack(keep) if keep else Table(names=cols)
+    t.write(out, format='csv', overwrite=True)
+    print('Gaia DR4 eclipsing binaries within', BLEND_ARCSEC, 'arcsec:', len(t), 'rows', flush=True)
+
+
 def main(argv=None):
     import argparse
     import sqlite3
@@ -291,6 +428,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='occulta recovered')
     ap.add_argument('--catalogues', default=str(paths.HOME / 'xmatch' / 'cat'))
     ap.add_argument('--out', default=str(paths.HOME / 'xmatch' / 'matches.csv'))
+    ap.add_argument('--gaia-dr4', action='store_true', help='(re)query the Gaia DR4 eclipsing binaries around each '
+                    'candidate into gaia_dr4_nb.csv of the catalogue folder before matching')
+    ap.add_argument('--gaia-tap', help='TAP service for --gaia-dr4 in place of the ESA archive, e.g. '
+                    'https://gaia.ari.uni-heidelberg.de/tap')
+    ap.add_argument('--extra', help='CSV of further stars to match (tic, ra, dec, period, t0 in BTJD, dur_h), such as the '
+                    'eclipsing binaries of the binary analysis, whose detections are not ready candidates')
     a = ap.parse_args(argv)
     from . import sources
     con = sqlite3.connect(paths.HOME / 'data' / 'hunt.db')
@@ -301,6 +444,22 @@ def main(argv=None):
                           (tic,)).fetchone()
         cands.append({'tic': tic, 'name': sources.name_of(tic), 'ra': pos[0] if pos else None,
                       'dec': pos[1] if pos else None, 'period': p, 't0': t0, 'dur_h': dur, 'objtype': ot})
+    if a.extra:
+        with open(a.extra, encoding='utf8') as f:
+            cands += [{'tic': int(r['tic']), 'name': sources.name_of(int(r['tic'])), 'ra': _num(r['ra']),
+                       'dec': _num(r['dec']), 'period': _num(r['period']), 't0': _num(r['t0']),
+                       'dur_h': _num(r['dur_h']), 'objtype': 'eclipsing binary'} for r in csv.DictReader(f)]
+    miss = [c['tic'] for c in cands if c['ra'] is None]
+    if miss:
+        got = tic_positions(miss)
+        for c in cands:
+            if c['tic'] in got:
+                c['ra'], c['dec'] = got[c['tic']]
+        left = [c['tic'] for c in cands if c['ra'] is None]
+        print(f'{len(miss)} candidates without a database position, {len(miss) - len(left)} taken from MAST'
+              + (f"; no position (TIC/name match only): {' '.join(map(str, left))}" if left else ''))
+    if a.gaia_dr4:
+        fetch_dr4(cands, Path(a.catalogues) / 'gaia_dr4_nb.csv', tap=a.gaia_tap)
     entries = load(a.catalogues)
     for tic, src, per, ep in con.execute('SELECT tic, src, period, epoch FROM known'):   # the survey's own copy of the lists
         entries.append({'cat': 'survey known table', 'kind': 'planet candidate', 'id': tic, 'ra': None, 'dec': None,
@@ -315,6 +474,8 @@ def main(argv=None):
     for x in v.values():
         n[x['verdict']] = n.get(x['verdict'], 0) + 1
     print(len(cands), 'candidates;', n)
+    tce = {r['tic'] for r in rows if r['kind'] == 'TCE' and r['relation']}
+    print(len(tce), 'candidates at the period of an unvetted TCE (recorded only, no class change)')
 
 
 if __name__ == '__main__':

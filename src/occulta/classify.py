@@ -3,8 +3,9 @@ contamination ratio) are filled from TIC v8.2 at MAST, and from the star table f
 radius follows as Rp = sqrt(depth) * R_star. A candidate is a planet below 2 R_J, a brown dwarf or low-mass star
 (ambiguous) between 2 and 3 R_J, and an eclipsing binary above 3 R_J or when the vetting found a secondary eclipse or an
 odd/even depth difference above 3 sigma. A host larger than 3 R_sun is flagged as a giant. Each host is also
-cross-matched with Gaia DR3: a two-body orbit at the transit period (or half or twice it) makes the candidate an
-eclipsing binary, with the companion mass from the spectroscopic mass function at sin i = 1; RUWE above 1.4, an orbit at
+cross-matched with Gaia DR3 and DR4: a two-body orbit at the transit period (or half or twice it) makes the candidate an
+eclipsing binary, with the companion mass from the spectroscopic mass function at sin i = 1 (a companion between 13 M_J
+and 0.08 M_sun makes a planet candidate a brown dwarf or low-mass star); RUWE above 1.4, an orbit at
 another period, or an astrometric acceleration is noted. The same holds for the Gaia DR3 photometric eclipsing-binary
 catalogue (vari_eclipsing_binary), from Gaia's own sparse light curves. Radial velocities test the companion mass at
 the transit period (sin i = 1): Gaia DR3 RVS variability (K ~ half the robust amplitude, for hosts that fail the
@@ -36,6 +37,7 @@ against a flat light curve. ZTF depths and odd/even tests need at least three in
 whose median shows the eclipse. The label goes into the new candidate column objtype and the reason into notes.
 
     occulta classify [--status ready] [--no-gaia] [--no-external] [--sampler bootstrap|nested] [TIC ...]
+    occulta classify --gaia-dr4      (only the Gaia DR4 orbit and eclipsing-binary test, on the classified candidates)
 """
 import argparse
 import json
@@ -56,6 +58,7 @@ ALIAS_P_MAX = 1.0                   # d: only periods below this are tested (the
 ALIAS_R_MIN = 1.0                   # R_J: smaller radii are possible at every period
 ROCHE_H = 12.6                      # h: Roche period of a fluid body of 1 g/cc, P = ROCHE_H / sqrt(rho / (g/cc))
 M_MAX_MJ = 13.0                     # M_J: deuterium-burning limit, the heaviest planet
+MJ_MSUN = 9.5458e-4                 # Jupiter mass in solar masses
 RHO_J = 1.326                       # g/cc, mean density of Jupiter
 
 
@@ -260,6 +263,7 @@ def strip_class(notes):
 
 
 GAIA_RADIUS_DEG = 2 / 3600         # brightest Gaia DR3 source within 2 arcsec is the host
+GAIA4_RADIUS_DEG = 3 / 3600        # DR4 (epoch 2017.5) against the J2000 TIC positions: high proper motions move hosts 2-3 arcsec
 RUWE_MAX = 1.4                      # above this the single-star astrometric fit is poor (unresolved companion)
 P_TOL = 0.02                        # Gaia orbit period agrees with the transit period (or 1/2, 2x) to 2 per cent
 
@@ -336,26 +340,89 @@ def companion_mass(p_day, k1_kms, ecc, m1_sun):
     return m2
 
 
+def gaia_dr4(con, tics):
+    """{tic: dict} of the Gaia DR4 entry of each host (brightest source within GAIA4_RADIUS_DEG): every two-body orbit
+    of nss_two_body_orbit (DR4 may give an SB1 and an astrometric solution for one source) and the period of
+    vari_eclipsing_binary, in the form gaia_test reads. Returns {} when the archive cannot be reached."""
+    import tempfile
+    from pathlib import Path
+    from astropy.table import Table
+    from astroquery.gaia import Gaia
+    pos = positions(con, tics)
+    if not pos:
+        return {}
+    q = f"""SELECT u.sid, g.source_id AS gsid, g.phot_g_mean_mag AS gmag, o.solution_type AS orb, o.period,
+        o.eccentricity, o.semi_amplitude_primary AS k1, e.frequency AS ebfreq
+        FROM tap_upload.pos AS u JOIN gaiadr4.gaia_source AS g
+        ON 1=CONTAINS(POINT(u.ra, u.dec), CIRCLE(g.ra, g.dec, {GAIA4_RADIUS_DEG}))
+        LEFT JOIN gaiadr4.nss_two_body_orbit AS o ON o.source_id=g.source_id
+        LEFT JOIN gaiadr4.vari_eclipsing_binary AS e ON e.source_id=g.source_id"""
+    items, rows = list(pos.items()), []
+    for i in range(0, len(items), 300):              # the archive refuses long uploads at times: chunks, with retries
+        f = Path(tempfile.mkdtemp()) / 'pos.xml'
+        Table(rows=[(k, *v) for k, v in items[i:i + 300]], names=('sid', 'ra', 'dec'),
+              dtype=('i8', 'f8', 'f8')).write(f, format='votable')
+        for k in range(5):
+            try:
+                rows += list(Gaia.launch_job_async(q, upload_resource=str(f), upload_table_name='pos').get_results())
+                break
+            except Exception as e:
+                if k == 4:
+                    print(f'Gaia DR4 cross-match skipped: {e}')
+                    return {}
+                time.sleep(30)
+    num = lambda v: None if np.ma.is_masked(v) else float(v)
+    best, out = {}, {}
+    for row in rows:                                 # the brightest source within the radius is the host
+        sid, gm = int(row['sid']), num(row['gmag']) if num(row['gmag']) is not None else 99
+        if sid not in best or gm < best[sid][1]:
+            best[sid] = (int(row['gsid']), gm)
+    for row in rows:
+        sid = int(row['sid'])
+        if int(row['gsid']) != best[sid][0]:
+            continue
+        g = out.setdefault(sid, {'release': 'DR4', 'orbits': [], 'ebper': None, 'acc': None, 'ruwe': None})
+        if not np.ma.is_masked(row['orb']) and num(row['period']):
+            o = (str(row['orb']), num(row['period']), num(row['eccentricity']), num(row['k1']))
+            if o not in g['orbits']:
+                g['orbits'].append(o)
+        if num(row['ebfreq']):
+            g['ebper'] = 1 / num(row['ebfreq'])
+    return out
+
+
 def gaia_test(g, period, m1):
-    """(is_binary, note) from the Gaia DR3 entry of one host: an orbit at the transit period (or half or twice it)
-    means a stellar-mass companion that Gaia could detect, so the signal is an eclipsing binary."""
+    """(verdict, note) from the Gaia DR3 or DR4 entry of one host: an orbit at the transit period (or half or twice
+    it) means a companion that Gaia could detect; with the companion mass from the mass function, above MSTAR_MIN it
+    is a star and the signal an eclipsing binary (verdict True), between M_MAX_MJ and MSTAR_MIN a brown dwarf or
+    low-mass star (verdict 'low'); without a semi-amplitude (astrometric orbit) the orbit counts as stellar."""
     if not g:
         return False, ''
+    rel = g.get('release', 'DR3')
     notes = []
-    if g['orb'] and g['period'] and period:
-        ratio = g['period'] / period
+    orbits = g.get('orbits') or ([(g['orb'], g['period'], g['ecc'], g['k1'])] if g.get('orb') else [])
+    for orb, p, ecc, k1 in orbits:
+        if not (orb and p and period):
+            continue
+        ratio = p / period
         hit = next((m for m in (1, 0.5, 2) if abs(ratio / m - 1) < P_TOL), None)
         if hit:
-            m2 = companion_mass(g['period'], g['k1'], g['ecc'], m1)
+            m2 = companion_mass(p, k1, ecc, m1)
             mtxt = f', M2 {m2:.2f} M_sun' if m2 else ''
-            return True, f"Gaia DR3 {g['orb']} orbit P {g['period']:.3f} d ({hit}x transit period){mtxt}"
-        notes.append(f"Gaia DR3 {g['orb']} orbit at P {g['period']:.2f} d (not the transit period)")
+            note = f"Gaia {rel} {orb} orbit P {p:.3f} d ({hit}x transit period){mtxt}"
+            if m2 is not None and M_MAX_MJ * MJ_MSUN < m2 <= MSTAR_MIN:
+                return 'low', note
+            if m2 is None or m2 > MSTAR_MIN:
+                return True, note
+            notes.append(note)
+            continue
+        notes.append(f"Gaia {rel} {orb} orbit at P {p:.2f} d (not the transit period)")
     if g.get('ebper') and period:
         ratio = g['ebper'] / period
         hit = next((m for m in (1, 0.5, 2) if abs(ratio / m - 1) < P_TOL), None)
         if hit:
-            return True, f"Gaia DR3 eclipsing binary in its own photometry, P {g['ebper']:.3f} d ({hit}x transit period)"
-        notes.append(f"Gaia DR3 photometric eclipsing binary at P {g['ebper']:.2f} d")
+            return True, f"Gaia {rel} eclipsing binary in its own photometry, P {g['ebper']:.3f} d ({hit}x transit period)"
+        notes.append(f"Gaia {rel} photometric eclipsing binary at P {g['ebper']:.2f} d")
     if g['acc']:
         notes.append(f"Gaia DR3 astrometric {g['acc']}")
     if g['ruwe'] and g['ruwe'] > RUWE_MAX:
@@ -1381,6 +1448,7 @@ def run(status='ready', tics=None, gaia=True, external=True, sampler='bootstrap'
     fill_tic(con, [r[0] for r in rows if stellar_radius(con, r[0]) is None])
     pos = positions(con, [r[0] for r in rows])
     gd = gaia_dr3(con, [r[0] for r in rows]) if gaia else {}
+    g4 = gaia_dr4(con, [r[0] for r in rows]) if gaia else {}
     if gaia and pos and not gd:
         # without Gaia the orbit, RV and eclipsing-binary tests vanish and binaries fall back to planets: write nothing
         raise RuntimeError('Gaia DR3 cross-match failed or matched no host; no class written (retry, or --no-gaia)')
@@ -1471,11 +1539,15 @@ def run(status='ready', tics=None, gaia=True, external=True, sampler='bootstrap'
             st, snote = shape_test(con, tic, snr, dur, dk or 0, g, rs if use else None, m1 if use else None,
                                    rsamp=rsamp, sampler=sampler)
             t, why = (st, f'{snote}; was unclassified: {why}') if st else (t, f'{why}; {snote}')
-        tests = [gaia_test(gd.get(tic), period, m1), gaia_rv(gd.get(tic), period, m1),
+        tests = [gaia_test(gd.get(tic), period, m1), gaia_test(g4.get(tic), period, m1), gaia_rv(gd.get(tic), period, m1),
                  apogee_test(ap.get(tic), period, m1), lamost_test(lm.get(tic), period, m1), (zeb, znote),
                  lc_test(sa, pc)]
         for eb, note in tests:
-            if eb:
+            if eb == 'low':                      # a Gaia orbit with a substellar or low-mass companion at the period
+                if t == 'planet':
+                    t = 'brown dwarf or low-mass star'
+                why = note + '; ' + why
+            elif eb:
                 t, why = 'eclipsing binary', note + '; ' + why
             elif note:
                 why += '; ' + note
@@ -1495,6 +1567,39 @@ def run(status='ready', tics=None, gaia=True, external=True, sampler='bootstrap'
     return counts
 
 
+def gaia_recheck(statuses=('ready', 'reviewed', 'review_user')):
+    """Gaia DR4 orbit and eclipsing-binary test (gaia_test, the thresholds of the DR3 test) on the classified
+    candidates, without rerunning the light-curve and external checks: a DR4 orbit at the transit period with a
+    stellar companion, or a DR4 eclipsing binary at it, makes the candidate an eclipsing binary; a companion between
+    M_MAX_MJ and MSTAR_MIN makes a planet candidate a brown dwarf or low-mass star. The DR4 note goes in front of the
+    class reason, as in run()."""
+    con = survey.db()
+    q = ','.join('?' * len(statuses))
+    rows = con.execute(f'SELECT tic, period, objtype, notes FROM candidate WHERE status IN ({q})', statuses).fetchall()
+    g4 = gaia_dr4(con, [r[0] for r in rows])
+    if positions(con, [r[0] for r in rows]) and not g4:
+        raise RuntimeError('Gaia DR4 cross-match failed or matched no host; nothing written')
+    counts = {}
+    for tic, period, t, notes in rows:
+        if 'Gaia DR4' in (notes or ''):          # tested already
+            continue
+        eb, note = gaia_test(g4.get(tic), period, stellar_mass(con, tic))
+        if not eb:
+            continue
+        new = 'eclipsing binary' if eb is True else 'brown dwarf or low-mass star' if t == 'planet' else t
+        old = f'class: {t} ('
+        notes = notes.replace(old, f'class: {new} ({note}; ', 1) if old in (notes or '') else \
+            f"{notes or ''}; class: {new} ({note})"
+        con.execute('UPDATE candidate SET objtype=?, notes=?, updated=? WHERE tic=?',
+                    (new, notes, time.strftime('%Y-%m-%d %H:%M'), tic))
+        counts.setdefault(f'{t} -> {new}', []).append(tic)
+    con.commit()
+    print(f'Gaia DR4: {len(g4)} hosts matched')
+    for k, v in sorted(counts.items()):
+        print(f'{k:50s} {len(v)}: ' + ' '.join(map(str, v)))
+    return counts
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog='occulta classify', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1507,8 +1612,13 @@ def main(argv):
     ap.add_argument('--sampler', choices=('bootstrap', 'nested'), default='bootstrap',
                     help='errors of the transit-shape fit: bootstrap of least-squares fits (default) or nested '
                     'sampling with dynesty, which also gives the evidence of the transit against a flat light curve')
+    ap.add_argument('--gaia-dr4', action='store_true', help='only the Gaia DR4 orbit and eclipsing-binary test on the '
+                    'classified candidates (status ready, reviewed, review_user)')
     ap.add_argument('tic', type=int, nargs='*')
     a = ap.parse_args(argv)
+    if a.gaia_dr4:
+        gaia_recheck()
+        return
     if a.lc:
         lc_checks(a.tic, a.status, keep=a.keep)
         return
