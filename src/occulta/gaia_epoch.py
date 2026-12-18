@@ -14,7 +14,7 @@ gaia_epoch_phot  Host exclusion and neighbour eclipse. The G-band epoch photomet
                  CTRL_PHASES, away from the primary and secondary windows, must stay below CTRL_SNR on that neighbour,
                  so that a neighbour that dims at any phase (noise, rotation, other variability) never counts.
 gaia_epoch_rv    The DR4 epoch RVS radial velocities (at least RV_MIN_N valid epochs) are fitted with a circular orbit
-                 phased to the transit, v = gamma - K sin(2 pi (t - T0) / P), so that the star recedes after the transit;
+                 phased to the transit, v = gamma - K sin(2 pi (t - T0) / P), so that the star approaches after the transit;
                  the error of K is scaled up by sqrt(chi2/dof) when the fit leaves excess scatter. A planet or brown-dwarf
                  candidate with K above RV_SNR sigma is a stellar companion when M2 (sin i = 1) exceeds MSTAR_MIN, and
                  a brown dwarf or low-mass star between M_MAX_MJ and MSTAR_MIN. False-alarm control: K is refitted at
